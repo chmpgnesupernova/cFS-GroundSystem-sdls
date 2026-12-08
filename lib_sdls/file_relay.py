@@ -1,5 +1,5 @@
-"""File relay for the Ground System windows: the uplink commands, the chunk plan, and the
-small state file the telemetry window shares with the command window.
+"""File relay for the Ground System windows: the uplink commands, the chunk plan, the
+automatic uplink (AutoUpload) and the small state file the telemetry window writes.
 
 Uplink (FILE_DL relay engine, MID 0x18C3, apps/file_dl/README.md 2.3), all big endian:
     CC 1 START   Filename[64] (/cf/relay/<name>), FileSize[4], Crc32[4], DestTag, Spare[3]   84 B
@@ -10,7 +10,7 @@ Uplink (FILE_DL relay engine, MID 0x18C3, apps/file_dl/README.md 2.3), all big e
 plus TO_LAB 0x1880 CC 6 OUTPUT_ENABLE dest_IP[16] (main TM destination, port 1235).
 The receiving side's commands (ADD_DEST, DONE, REMOVE_DEST, RESEND) are in file_rx.py.
 
-State file (JSON, written by the File telemetry window, read by the command window):
+State file (JSON, written by the Data telemetry window, for other tools and scripts):
     {"time": <unix s>, "transmit": <file_rx.parse_status dict or null>,
      "receive": {"name", "size", "received", "missing": [[off, len], ...], "end_crc",
                  "file_crc", "state", "verified", "path", "dest_tag"} or null}
@@ -204,3 +204,156 @@ def send_chunks(send, upload, offsets, sleep, progress=None, stopped=lambda: Fal
             progress(i, len(offsets))
         sleep(CMD_GAP)
     return len(offsets), None
+
+
+# ---------------------------------------------------------------- automatic uplink
+
+STATUS_WAIT = 3.0  # s for a status after END / STATUS before asking again
+STATUS_ASKS = 3  # STATUS commands before giving up on a status
+MAX_ROUNDS = 20  # END rounds (each resends what the status lists missing)
+VERIFY_RATE = 16 * CHUNK / 0.1  # B/s the satellite reads back (FILE_UL_VERIFY_CHUNKS per 100 ms)
+
+
+class StatusBox:
+    """The latest relay status (0x08C2) and a counter, filled by the zmq listener thread
+    and waited on by the upload thread."""
+
+    def __init__(self):
+        import threading  # noqa: PLC0415
+
+        self._cond = threading.Condition()
+        self.seq = 0
+        self.status = None
+
+    def put(self, status):
+        with self._cond:
+            self.seq += 1
+            self.status = status
+            self._cond.notify_all()
+
+    def wait(self, after, timeout):
+        """The status once its counter is past `after`, else None after `timeout` s."""
+        with self._cond:
+            self._cond.wait_for(lambda: self.seq > after, timeout)
+            return self.status if self.seq > after else None
+
+
+class AutoUpload:
+    """Sends one file to the relay engine without operator steps:
+
+        START, STATUS        the status must show this file RECEIVING (else busy / refused)
+        DATA x n             every chunk (only the missing ones when an earlier try left a part)
+        END                  status RECEIVING + gaps -> DATA for the gaps, END again
+                             status VERIFYING        -> wait for the satellite's own status
+                             status COMPLETE         -> done (the satellite then relays it)
+                             status FAILED           -> stop (the file did not verify on board)
+    stop() makes the run send CANCEL and return. report(text) gets each step."""
+
+    def __init__(self, send, upload, dest_tag, box, report=print, sleep=None):
+        import time  # noqa: PLC0415
+
+        self.send, self.upload, self.dest_tag, self.box = send, upload, dest_tag, box
+        self.report = report
+        self.sleep = sleep or time.sleep
+        self.stopped = False
+
+    def stop(self):
+        self.stopped = True
+
+    # --- helpers ---
+
+    def _send(self, packet, what):
+        error = self.send(packet)
+        if error:
+            raise _UploadError(f"{what} not sent: {error}")
+        self.sleep(CMD_GAP)
+
+    def _ours(self, s):
+        u = self.upload
+        return s["name"] == u.board_name and s["size"] == u.size and s["expected_crc"] == u.crc32
+
+    def _wait(self, after, timeout=None):
+        """A status newer than `after`; asks with STATUS when none comes in `timeout` s."""
+        timeout = STATUS_WAIT if timeout is None else timeout
+        for attempt in range(STATUS_ASKS + 1):
+            if attempt:
+                after = self.box.seq
+                self._send(status_command(), "STATUS")
+            waited = 0.0
+            while waited < timeout:
+                if self.stopped:
+                    raise _Stopped()
+                step = min(0.2, timeout - waited)
+                status = self.box.wait(after, step)
+                if status is not None:
+                    return status
+                waited += step
+        raise _UploadError("no relay status from the satellite: is telemetry sent to this station "
+                           "(Command System: Enable Tlm) and the Telemetry System running?")
+
+    def _data(self, offsets):
+        total = len(offsets)
+        for i, off in enumerate(offsets, 1):
+            if self.stopped:
+                raise _Stopped()
+            self._send(data_command(off, self.upload.chunk(off)), "DATA")
+            self.report(f"DATA {i}/{total}")
+
+    # --- run ---
+
+    def run(self):
+        """Returns (ok, message)."""
+        try:
+            return True, self._run()
+        except _Stopped:
+            self.send(cancel_command())
+            return False, "stopped: upload cancelled on board"
+        except _UploadError as exc:
+            return False, str(exc)
+
+    def _run(self):
+        u = self.upload
+        after = self.box.seq
+        self._send(relay_start_command(u.name, u.size, u.crc32, self.dest_tag), "START")
+        self._send(status_command(), "STATUS")
+        s = self._wait(after)
+        if not self._ours(s):
+            if s["state"] in ("RECEIVING", "VERIFYING"):
+                raise _UploadError(f"satellite busy: {s['name']} is still being uploaded")
+            raise _UploadError(f"START not accepted (relay {s['state']})")
+        self.report(f"START {u.board_name} accepted ({u.size} B, tag {self.dest_tag})")
+
+        gaps = s["gaps"] if s["state"] == "RECEIVING" and 0 < s["received"] and s["total_gaps"] <= len(s["gaps"]) \
+            else None  # a part left by an earlier try: send only what it misses
+        if s["state"] == "RECEIVING":
+            self._data(plan_chunks(u.size, gaps))
+
+        for _ in range(MAX_ROUNDS):
+            after = self.box.seq
+            if s["state"] == "RECEIVING":
+                self._send(end_command(), "END")
+                s = self._wait(after)
+            if not self._ours(s):
+                raise _UploadError(f"relay now shows {s['name'] or 'no file'} ({s['state']})")
+            if s["state"] == "RECEIVING":
+                missing = s["size"] - s["received"]
+                self.report(f"{missing} B missing on board, sending again")
+                self._data(plan_chunks(u.size, s["gaps"] or None))
+            elif s["state"] == "VERIFYING":
+                self.report("all data on board, satellite is checking the file")
+                s = self._wait(self.box.seq, timeout=STATUS_WAIT + u.size / VERIFY_RATE)
+            elif s["state"] == "COMPLETE":
+                return f"{u.board_name} uploaded and checked on board ({u.size} B)"
+            elif s["state"] == "FAILED":
+                raise _UploadError(f"{u.board_name} did not check out on board: START again")
+            else:
+                raise _UploadError(f"upload ended on board ({s['state']})")
+        raise _UploadError(f"still incomplete after {MAX_ROUNDS} rounds")
+
+
+class _UploadError(Exception):
+    pass
+
+
+class _Stopped(Exception):
+    pass

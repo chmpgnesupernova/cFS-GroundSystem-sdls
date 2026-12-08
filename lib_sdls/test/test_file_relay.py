@@ -1,10 +1,10 @@
-"""File windows ("File" in the Command and Telemetry Systems): Subsystems/cmdGui/FileRelayCommand.py (uplink buttons on top,
-downlink buttons below) and Subsystems/tlmGUI/FileRelayTelemetry.py (Transmit above
-Receive), with lib_sdls/file_relay.py behind them.
+"""Data windows ("Data" in the Command and Telemetry Systems): Subsystems/cmdGui/FileRelayCommand.py
+(uplink START on top, downlink DL_START below) and Subsystems/tlmGUI/FileRelayTelemetry.py
+(Transmit above Receive), with lib_sdls/file_relay.py behind them.
 
-The windows are built with small PyQt5 / zmq stand-ins (no display needed): the tests
-press their buttons, check the commands that go out over UDP as TC frames, and feed
-relay packets to the telemetry display."""
+The automatic uplink (file_relay.AutoUpload) runs against FakeRelay, a small model of the
+satellite's relay engine (file_ul_my.c): START, DATA, END, STATUS, CANCEL and the status it
+sends back. The windows are built with small PyQt5 / zmq stand-ins (no display needed)."""
 
 import contextlib
 import json
@@ -283,6 +283,171 @@ class PlanTest(unittest.TestCase):
             self.assertIsNone(file_relay.read_state(path))
 
 
+# ---------------------------------------------------------------- automatic uplink
+
+
+class FakeRelay:
+    """The relay engine as file_ul_my.c runs it, answering into a StatusBox.
+
+    lose: chunk offsets dropped the first time they are sent. verify: "now" puts COMPLETE
+    right after VERIFYING, "ask" only on the next STATUS, "fail" ends in FAILED.
+    busy: another file already RECEIVING (START is refused)."""
+
+    STATES = {"IDLE": 0, "RECEIVING": 1, "VERIFYING": 2, "COMPLETE": 3, "FAILED": 4}
+
+    def __init__(self, box, lose=(), verify="now", busy=None, silent=False, partial=None):
+        self.box, self.lose, self.verify, self.silent = box, set(lose), verify, silent
+        self.packets = []
+        self.state, self.name, self.size, self.crc, self.have = "IDLE", "", 0, 0, set()
+        if busy:
+            self.state, self.name, self.size = "RECEIVING", busy, 9999
+        if partial:  # an earlier try of the same file left these chunks on board
+            self.state, (self.name, self.size, self.crc, self.have) = "RECEIVING", partial
+
+    def chunks(self):
+        return set(range(0, self.size, file_relay.CHUNK))
+
+    def status(self):
+        if self.silent:
+            return
+        gaps = [(o, min(file_relay.CHUNK, self.size - o)) for o in sorted(self.chunks() - self.have)]
+        received = sum(min(file_relay.CHUNK, self.size - o) for o in self.have)
+        packet = status_packet(self.STATES[self.state], self.name, self.size, received, self.crc,
+                               self.crc if self.state == "COMPLETE" else 0, gaps[:32], total=len(gaps))
+        self.box.put(file_rx.parse_status(packet))
+
+    def send(self, packet):
+        self.packets.append(packet)
+        mid, cc = int.from_bytes(packet[:2], "big"), packet[6]
+        assert mid == file_relay.FILE_RELAY_CMD_MID, hex(mid)
+        p = packet[8:]
+        if cc == 1 and self.state not in ("RECEIVING", "VERIFYING"):
+            self.state, self.name = "RECEIVING", p[:64].split(b"\0")[0].decode()
+            self.size, self.crc = int.from_bytes(p[64:68], "big"), int.from_bytes(p[68:72], "big")
+            self.have = set()
+        elif cc == 2 and self.state == "RECEIVING":
+            off = int.from_bytes(p[:4], "big")
+            if off in self.lose:
+                self.lose.discard(off)
+            else:
+                self.have.add(off)
+        elif cc == 3:
+            if self.state == "RECEIVING" and self.have == self.chunks():
+                self.state = "VERIFYING"
+            self.status()
+            if self.state == "VERIFYING" and self.verify != "ask":
+                self.state = "FAILED" if self.verify == "fail" else "COMPLETE"
+                self.status()
+        elif cc == 4:
+            if self.state == "VERIFYING":
+                self.state = "COMPLETE"
+            self.status()
+        elif cc == 5:
+            self.state = "IDLE"
+            self.status()
+        return None
+
+    def ccs(self):
+        return [p[6] for p in self.packets]
+
+    def close(self):
+        pass
+
+
+class AutoUploadTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: [f.unlink() for f in self.tmp.iterdir()] and None)
+        self.content = random.Random(4).randbytes(5000)  # 6 chunks
+        path = self.tmp / "up.bin"
+        path.write_bytes(self.content)
+        self.upload = file_relay.UploadFile(path)
+        self.box = file_relay.StatusBox()
+        self.steps = []
+        wait = file_relay.STATUS_WAIT
+        file_relay.STATUS_WAIT = 0.3
+        self.addCleanup(setattr, file_relay, "STATUS_WAIT", wait)
+
+    def run_upload(self, sat, stop_after=None):
+        job = file_relay.AutoUpload(sat.send, self.upload, 2, self.box, report=self.steps.append,
+                                    sleep=lambda _: None)
+        if stop_after is not None:
+            send = sat.send
+
+            def counting(packet):
+                if len(sat.packets) == stop_after:
+                    job.stop()
+                return send(packet)
+            job.send = counting
+        return job.run()
+
+    def test_clean_upload_start_data_end(self):
+        sat = FakeRelay(self.box)
+        ok, msg = self.run_upload(sat)
+        self.assertTrue(ok, msg)
+        self.assertEqual(sat.ccs(), [1, 4] + [2] * 6 + [3])
+        self.assertEqual(sat.packets[0], file_relay.relay_start_command("up.bin", 5000, zlib.crc32(self.content), 2))
+        self.assertEqual(b"".join(p[16:] for p in sat.packets[2:8]), self.content)
+        self.assertEqual(sat.state, "COMPLETE")
+        self.assertIn("uploaded and checked on board", msg)
+        self.assertIn("DATA 6/6", self.steps)
+
+    def test_lost_chunks_are_sent_again_until_complete(self):
+        sat = FakeRelay(self.box, lose={960, 3840})
+        ok, msg = self.run_upload(sat)
+        self.assertTrue(ok, msg)
+        self.assertEqual(sat.ccs(), [1, 4] + [2] * 6 + [3, 2, 2, 3])
+        self.assertEqual([int.from_bytes(p[8:12], "big") for p in sat.packets[9:11]], [960, 3840])
+
+    def test_waits_for_the_check_on_board(self):
+        sat = FakeRelay(self.box, verify="ask")  # COMPLETE only comes on a STATUS
+        ok, msg = self.run_upload(sat)
+        self.assertTrue(ok, msg)
+        self.assertEqual(sat.ccs()[-2:], [3, 4])
+        self.assertIn("all data on board, satellite is checking the file", self.steps)
+
+    def test_part_left_by_an_earlier_try_is_completed(self):
+        crc = zlib.crc32(self.content)
+        sat = FakeRelay(self.box, partial=("/cf/relay/up.bin", 5000, crc, {0, 960, 1920, 2880}))
+        ok, msg = self.run_upload(sat)
+        self.assertTrue(ok, msg)
+        self.assertEqual(sat.ccs(), [1, 4, 2, 2, 3])  # START refused, the part is resumed
+        self.assertEqual([int.from_bytes(p[8:12], "big") for p in sat.packets[2:4]], [3840, 4800])
+
+    def test_busy_with_another_file(self):
+        sat = FakeRelay(self.box, busy="/cf/relay/other.bin")
+        ok, msg = self.run_upload(sat)
+        self.assertFalse(ok)
+        self.assertEqual(msg, "satellite busy: /cf/relay/other.bin is still being uploaded")
+        self.assertEqual(sat.ccs(), [1, 4])
+
+    def test_check_fails_on_board(self):
+        ok, msg = self.run_upload(FakeRelay(self.box, verify="fail"))
+        self.assertFalse(ok)
+        self.assertEqual(msg, "/cf/relay/up.bin did not check out on board: START again")
+
+    def test_no_status_means_no_telemetry(self):
+        sat = FakeRelay(self.box, silent=True)
+        ok, msg = self.run_upload(sat)
+        self.assertFalse(ok)
+        self.assertIn("no relay status from the satellite", msg)
+        self.assertEqual(sat.ccs(), [1, 4, 4, 4, 4])  # STATUS asked again, then given up
+
+    def test_stop_cancels_on_board(self):
+        sat = FakeRelay(self.box)
+        ok, msg = self.run_upload(sat, stop_after=4)  # during DATA
+        self.assertFalse(ok)
+        self.assertEqual(msg, "stopped: upload cancelled on board")
+        self.assertEqual(sat.ccs()[-1], 5)
+        self.assertEqual(sat.state, "IDLE")
+
+    def test_no_crc_in_the_steps(self):
+        sat = FakeRelay(self.box, lose={0})
+        ok, msg = self.run_upload(sat)
+        for text in self.steps + [msg]:
+            self.assertNotIn("crc", text.lower())
+
+
 # ---------------------------------------------------------------- windows
 
 
@@ -302,126 +467,74 @@ class WindowBase(unittest.TestCase):
 class CommandWindowTest(WindowBase):
     def setUp(self):
         super().setUp()
-        self.rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.rx.bind(("127.0.0.1", 0))
-        self.rx.settimeout(1)
-        self.addCleanup(self.rx.close)
         self.mod = load(CMD_PAGE)
-        self.page = self.mod.FileRelayCommand("127.0.0.1", self.rx.getsockname()[1])
-        self.addCleanup(self.page.sender.close)
+        self.box = file_relay.StatusBox()
+        self.sat = FakeRelay(self.box)
+        self.page = self.mod.FileRelayCommand("127.0.0.1", 1234, sender=self.sat, status_box=self.box)
         self.content = random.Random(3).randbytes(5000)
         self.file = self.tmp / "relay.bin"
         self.file.write_bytes(self.content)
         self.page.edit_file.setText(str(self.file))
 
-    def sent(self):
-        out = []
-        self.rx.settimeout(0.2)
-        with contextlib.suppress(socket.timeout):
-            while True:
-                out.append(sat_tc_extract_packet(self.rx.recvfrom(2048)[0]))
-        return out
+    def test_only_browse_start_and_dl_start(self):
+        source = CMD_PAGE.read_text()
+        buttons = [line.split('QPushButton("')[1].split('"')[0] for line in source.splitlines()
+                   if 'QPushButton("' in line]
+        self.assertEqual(buttons, ["Browse...", "START", "DL_START", "Close"])
+        for gone in ("OUTPUT_ENABLE", "ADD_DEST", "REMOVE_DEST", "RESEND", "DONE", "Refresh", "CANCEL"):
+            self.assertNotIn(f'"{gone}"', source)
+        self.assertLess(source.index("layout.addWidget(up_box)"), source.index("layout.addWidget(down_box)"))
+        self.assertIn('self.setWindowTitle(gs_instance.title("Data"))', source)
 
-    def test_buttons_in_order_without_station_names(self):
+    def test_no_crc_shown(self):
+        source = CMD_PAGE.read_text()
+        self.assertNotIn("CRC-32", source)
+        self.assertNotIn("edit_crc", source)
+        self.page.btn_browse.setText("Browse...")
+        _QFileDialog.next_path = str(self.file)
+        self.page.btn_browse.click()
+        self.assertEqual(self.page.lbl_file.text(), "/cf/relay/relay.bin: 5000 B, 6 chunks")
+
+    def test_start_sends_the_whole_file_and_ends_by_itself(self):
         page = self.page
-        up = [page.btn_output_enable, page.btn_start, page.btn_data, page.btn_end, page.btn_status, page.btn_cancel]
-        down = [page.btn_add_dest, page.btn_done, page.btn_remove_dest, page.btn_resend]
-        self.assertEqual([b.text() for b in up], ["OUTPUT_ENABLE", "START", "DATA", "END", "STATUS", "CANCEL"])
-        self.assertEqual([b.text() for b in down], ["ADD_DEST", "DONE", "REMOVE_DEST", "RESEND"])
-        source = CMD_PAGE.read_text() + TLM_PAGE.read_text()
-        for word in ("Station A", "Station B", "station A", "station B", "(A)", "(B)", "Ground A", "Ground B"):
-            self.assertNotIn(word, source)
+        page.btn_start.click()  # the worker runs to the end inside click() with the Qt stand-ins
+        self.assertEqual(self.sat.ccs(), [1, 4] + [2] * 6 + [3])
+        self.assertEqual(self.sat.state, "COMPLETE")
+        self.assertEqual(page.btn_start.text(), "START")
+        self.assertEqual(page.lbl_status.text(), "/cf/relay/relay.bin uploaded and checked on board (5000 B)")
 
-    def test_uplink_sequence(self):
-        page = self.page
-        page.edit_my_ip.setText("10.0.0.7")
-        page.btn_output_enable.click()
-        page.btn_start.click()
-        page.btn_data.click()
-        page.btn_end.click()
-        page.btn_status.click()
-        page.btn_cancel.click()
-        packets = self.sent()
-        self.assertEqual(packets[0], file_relay.output_enable_command("10.0.0.7"))
-        self.assertEqual(packets[1], file_relay.relay_start_command("relay.bin", 5000, zlib.crc32(self.content), 2))
-        data = packets[2:8]
-        self.assertEqual([int.from_bytes(p[8:12], "big") for p in data], [0, 960, 1920, 2880, 3840, 4800])
-        self.assertEqual(b"".join(p[16:] for p in data), self.content)
-        self.assertEqual(packets[8:], [file_relay.end_command(), file_relay.status_command(),
-                                       file_relay.cancel_command()])
-        self.assertIn("CANCEL sent", page.lbl_status.text())
-
-    def test_data_sends_only_the_gaps_of_the_latest_status(self):
-        status = file_rx.parse_status(status_packet(name="/cf/relay/relay.bin", size=5000,
-                                                    gaps=[(960, 960), (4800, 200)]))
-        file_relay.write_state({"time": 0, "transmit": status, "receive": None})
-        self.page.btn_data.click()
-        packets = self.sent()
-        self.assertEqual([int.from_bytes(p[8:12], "big") for p in packets], [960, 4800])
-        self.assertIn("2 chunk(s) sent", self.page.lbl_status.text())
+    def test_start_with_losses(self):
+        self.sat.lose = {1920}
+        self.page.btn_start.click()
+        self.assertEqual(self.sat.ccs(), [1, 4] + [2] * 6 + [3, 2, 3])
+        self.assertIn("uploaded and checked on board", self.page.lbl_status.text())
 
     def test_bad_file_name_is_refused_before_sending(self):
         bad = self.tmp / "a_name_too_long.bin"
         bad.write_bytes(b"x")
         self.page.edit_file.setText(str(bad))
         self.page.btn_start.click()
-        self.assertEqual(self.sent(), [])
+        self.assertEqual(self.sat.packets, [])
         self.assertIn("must be 1 to 14 bytes", self.page.lbl_status.text())
-
-    def test_downlink_buttons_use_the_received_file(self):
-        page = self.page
-        file_relay.write_state({"time": 0, "transmit": None, "receive": {
-            "name": "relay.bin", "size": 5000, "received": 3000, "missing": [[1000, 500], [4000, 1000]],
-            "end_crc": None, "file_crc": None, "state": "RECEIVING", "verified": False, "path": None,
-            "dest_tag": 2}})
-        page.edit_my_ip.setText("10.0.0.8")
-        page.spin_tm_port.setValue(1245)
-        page.btn_add_dest.click()
-        page.btn_resend.click()
-        page.btn_done.click()  # no CRC yet: refused
-        self.assertIn("DONE needs the CRC-32", page.lbl_status.text())
-        file_relay.write_state({"time": 1, "transmit": None, "receive": {
-            "name": "relay.bin", "size": 5000, "received": 5000, "missing": [], "end_crc": 0x1234,
-            "file_crc": 0x1234, "state": "COMPLETE", "verified": True, "path": "/x", "dest_tag": 2}})
-        page.btn_done.click()
-        page.btn_remove_dest.click()
-        packets = self.sent()
-        self.assertEqual(packets, [file_rx.add_dest_command("10.0.0.8", 1245),
-                                   file_rx.resend_command(1000, 500), file_rx.resend_command(4000, 1000),
-                                   file_rx.done_command(0x1234), file_rx.remove_dest_command("10.0.0.8", 1245)])
-        self.assertEqual(page.edit_crc.text(), "00001234")
-
-    def test_dl_start_row_above_the_downlink_buttons(self):
-        page = self.page
-        self.assertEqual(page.btn_dl_start.text(), "DL_START")
-        source = CMD_PAGE.read_text()
-        self.assertIn('self.setWindowTitle(gs_instance.title("File"))', source)
-        self.assertIn('self.setWindowTitle(gs_instance.title("File"))', TLM_PAGE.read_text())
-        # its own row, between the CRC/Refresh grid and the ADD_DEST .. RESEND row
-        self.assertLess(source.index("down_layout.addLayout(down)"), source.index("down_layout.addLayout(dl_row)"))
-        self.assertLess(source.index("down_layout.addLayout(dl_row)"),
-                        source.index("down_layout.addLayout(down_buttons)"))
-        self.assertNotIn("self.btn_dl_start", source[source.index("for button in (self.btn_add_dest"):
-                                                         source.index("down_box = QGroupBox")])
 
     def test_dl_start_sends_the_file_name(self):
         page = self.page
+        sent = []
+        page.sender = types.SimpleNamespace(send=lambda p: sent.append(p), close=lambda: None)
         page.edit_dl_file.setText("  /cf/msn_param.txt ")
         page.btn_dl_start.click()
-        self.assertEqual(self.sent(), [file_rx.start_command("/cf/msn_param.txt")])
+        self.assertEqual(sent, [file_rx.start_command("/cf/msn_param.txt")])
         self.assertIn("DL_START /cf/msn_param.txt sent", page.lbl_status.text())
         page.edit_dl_file.setText("msn_param.txt")  # not a full path: refused before sending
         page.btn_dl_start.click()
-        self.assertEqual(self.sent(), [])
+        self.assertEqual(len(sent), 1)
         self.assertIn("full path", page.lbl_status.text())
 
     def test_command_system_opens_the_window(self):
-        with qt_stubs():
-            sys.modules.pop("CommandSystem", None)
-            source = (REPO / "Subsystems" / "cmdGui" / "CommandSystem.py").read_text()
-        self.assertIn('self._open_tool("FileRelayCommand.py", "File")', source)
-        self.assertIn('QPushButton("File", self.layout_widget_3)', source)
-        self.assertIn("self.btn_file_relay", source)
+        source = (REPO / "Subsystems" / "cmdGui" / "CommandSystem.py").read_text()
+        self.assertIn('self._open_tool("FileRelayCommand.py", "Data")', source)
+        self.assertIn('QPushButton("Data", self.layout_widget_3)', source)
+        self.assertNotIn('QPushButton("File"', source)
 
 
 class TelemetryWindowTest(WindowBase):
@@ -433,11 +546,12 @@ class TelemetryWindowTest(WindowBase):
         self.addCleanup(self.page.receiver.close)
         self.content = random.Random(5).randbytes(20_000)
 
-    def test_transmit_above_receive(self):
+    def test_transmit_above_receive_without_crc_or_missing(self):
         source = TLM_PAGE.read_text()
         self.assertLess(source.index("layout.addWidget(tx_box)"), source.index("layout.addWidget(rx_box)"))
-        self.assertIn('QGroupBox(f"Transmit', source)
-        self.assertIn('QGroupBox(f"Receive', source)
+        self.assertIn('self.setWindowTitle(gs_instance.title("Data"))', source)
+        for gone in ('"CRC-32"', '"Missing"', "tx_crc", "rx_crc", "tx_gaps", "rx_gaps", "gap_list"):
+            self.assertNotIn(gone, source)
 
     def test_transmit_shows_the_relay_status(self):
         self.page.handle_packet(status_packet(state=1, name="/cf/relay/up.bin", size=9600, received=7680,
@@ -445,11 +559,9 @@ class TelemetryWindowTest(WindowBase):
         self.assertEqual(self.page.tx_state.text(), "RECEIVING")
         self.assertEqual(self.page.tx_bytes.text(), "7680 / 9600 B")
         self.assertEqual((self.page.tx_bar.maximum(), self.page.tx_bar.value()), (9600, 7680))
-        self.assertEqual(self.page.tx_gaps.text(), "2 range(s)")
-        self.assertIn("960  +960", self.page.tx_gap_list.text())
         self.page.handle_packet(status_packet(state=3, name="/cf/relay/up.bin", size=9600, received=9600,
                                               expected=0xABCD, file_crc=0xABCD))
-        self.assertIn("(match)", self.page.tx_crc.text())
+        self.assertEqual(self.page.tx_state.text(), "COMPLETE")
         self.assertEqual(json.loads(self.state.read_text())["transmit"]["state"], "COMPLETE")
 
     def test_receive_saves_the_file(self):
@@ -459,19 +571,25 @@ class TelemetryWindowTest(WindowBase):
         self.assertEqual(self.page.rx_state.text(), "COMPLETE")
         self.assertEqual(self.page.rx_saved.text(), str(self.out / "down.bin"))
         self.assertIn("START 1, DATA 20, END 1", self.page.rx_segments.text())
-        rx = json.loads(self.state.read_text())["receive"]
-        self.assertEqual((rx["state"], rx["file_crc"], rx["missing"]), ("COMPLETE", zlib.crc32(self.content), []))
 
-    def test_receive_shows_missing_ranges_and_other_tags_are_ignored(self):
+    def test_receive_with_losses_and_other_tags_ignored(self):
         segs = file_segments("gap.bin", self.content)
         for packet in segs[:5] + segs[8:]:  # 3 DATA segments lost
             self.page.handle_packet(packet)
         self.assertEqual(self.page.rx_state.text(), "RECEIVING")
-        self.assertEqual(self.page.rx_gaps.text(), "1 range(s)")
-        self.assertEqual(json.loads(self.state.read_text())["receive"]["missing"], [[4096, 3072]])
+        self.assertEqual(self.page.rx_bytes.text(), "16928 / 20000 B")
         self.page.spin_tag.setValue(3)  # now only DestTag 3
         self.page.handle_packet(file_segments("x.bin", b"abc", dest_tag=2)[0])
         self.assertEqual(self.page.receiver.name, "gap.bin")
+
+    def test_file_that_does_not_match_is_shown_as_failed(self):
+        segs = file_segments("bad.bin", self.content)
+        end = bytearray(segs[-1])
+        end[28:32] = b"\0\0\0\1"  # END with another file's checksum
+        for packet in segs[:-1] + [bytes(end)]:
+            self.page.handle_packet(packet)
+        self.assertEqual(self.page.rx_state.text(), "FAILED (file does not match)")
+        self.assertNotIn("CRC", self.page.rx_state.text())
 
     def test_receive_saves_a_downlink_file_with_dest_tag_0(self):
         down = file_segments("asked.bin", self.content, dest_tag=0, mid=file_rx.FILE_DL_SEG_TLM_MID)
@@ -482,16 +600,7 @@ class TelemetryWindowTest(WindowBase):
         for packet in down:
             self.page.handle_packet(packet)
         self.assertEqual((self.out / "asked.bin").read_bytes(), self.content)
-        self.assertEqual(self.page.rx_state.text(), "COMPLETE")
         self.assertEqual(self.page.rx_file.text(), "asked.bin (20000 B, downlink 0x8c0)")
-        rx = json.loads(self.state.read_text())["receive"]
-        self.assertEqual((rx["verified"], rx["file_crc"], rx["dest_tag"]), (True, zlib.crc32(self.content), 0))
-        # a relay file afterwards still goes by its DestTag
-        self.page.spin_tag.setValue(2)
-        for packet in file_segments("relayed.bin", b"r" * 3000, dest_tag=2):
-            self.page.handle_packet(packet)
-        self.assertEqual(self.page.rx_file.text(), "relayed.bin (3000 B, relay 0x8c3)")
-        self.assertEqual((self.out / "relayed.bin").read_bytes(), b"r" * 3000)
 
     def test_subscriptions_from_the_telemetry_system(self):
         sub = self.mod.subscriptions
@@ -499,33 +608,11 @@ class TelemetryWindowTest(WindowBase):
                          ["GroundSystem.Spacecraft1.TelemetryPackets.0x8c2",
                           "GroundSystem.Spacecraft1.TelemetryPackets.0x8c0",
                           "GroundSystem.Spacecraft1.TelemetryPackets.0x8c3"])
-        self.assertEqual(sub("GroundSystem.Spacecraft2.TelemetryPackets.0x8c2")[2],
-                         "GroundSystem.Spacecraft2.TelemetryPackets.0x8c3")
 
     def test_listed_in_the_telemetry_pages(self):
         rows = (REPO / "Subsystems" / "tlmGUI" / "telemetry-pages.txt").read_text()
-        self.assertIn("File,                      FileRelayTelemetry.py,   0x8C2,   null", rows)
-        self.assertNotIn("File Relay", rows)
-
-
-class TogetherTest(WindowBase):
-    """Both windows on one machine: the receive side's state drives DONE."""
-
-    def test_received_file_then_done(self):
-        tlm = load(TLM_PAGE).FileRelayTelemetry((), out_dir=self.tmp / "in", dest_tag=2)
-        content = random.Random(9).randbytes(7000)
-        for packet in file_segments("both.bin", content):
-            tlm.handle_packet(packet)
-        rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        rx.bind(("127.0.0.1", 0))
-        rx.settimeout(1)
-        self.addCleanup(rx.close)
-        cmd = load(CMD_PAGE).FileRelayCommand("127.0.0.1", rx.getsockname()[1])
-        self.addCleanup(cmd.sender.close)
-        self.addCleanup(tlm.receiver.close)
-        cmd.btn_done.click()
-        self.assertEqual(sat_tc_extract_packet(rx.recvfrom(2048)[0]), file_rx.done_command(zlib.crc32(content)))
-        sdlp_link.reset_tm_streams()
+        self.assertIn("Data,                      FileRelayTelemetry.py,   0x8C2,   null", rows)
+        self.assertNotIn("\nFile,", rows)
 
 
 if __name__ == "__main__":

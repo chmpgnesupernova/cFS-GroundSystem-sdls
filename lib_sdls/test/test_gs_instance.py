@@ -196,12 +196,21 @@ class WindowsFollowTheInstanceTest(unittest.TestCase):
             self.addCleanup(os.remove, path)
             MiniCmdUtil("127.0.0.1", 9, "LE", "0x1882", 0)
 
-    def test_file_relay_add_dest_port_is_the_instance_port(self):
+    def test_data_window_listens_to_its_own_instance(self):
+        import types  # noqa: PLC0415
+        from unittest import mock  # noqa: PLC0415
+
         from test_file_relay import CMD_PAGE, load  # noqa: PLC0415
 
-        with clean_env(GS_INSTANCE="1245"), offset_file():
-            mod = load(CMD_PAGE)
-        self.assertEqual(mod.DEFAULT_TM_PORT, 1245)
+        import file_relay  # noqa: PLC0415
+
+        mod = load(CMD_PAGE)
+        addresses = []
+        sock = types.SimpleNamespace(connect=addresses.append, setsockopt_string=lambda *_: None)
+        zmq = types.SimpleNamespace(SUB=2, SUBSCRIBE=6, Context=lambda: types.SimpleNamespace(socket=lambda _: sock))
+        with clean_env(GS_INSTANCE="1245"), mock.patch.dict(sys.modules, {"zmq": zmq}):
+            mod.StatusListener(file_relay.StatusBox())
+        self.assertEqual(addresses, ["ipc:///tmp/GroundSystem-1245"])
 
 
 if __name__ == "__main__":
