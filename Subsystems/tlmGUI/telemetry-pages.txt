@@ -13,6 +13,7 @@
 Event Messages,            EventMessage.py,         0x808,   null
 STATUS,                    StatusTelemetry.py,      0x8D3,   null
 Data,                      FileRelayTelemetry.py,   0x8C2,   null
+Schedule App,              ScheduleTelemetry.py,    0x880,   null
 MSN HK Tlm,                GenericTelemetry.py,     0x8D0,   msn-hk-tlm.txt
 MSN TEMP Tlm,              GenericTelemetry.py,     0x8D1,   msn-temp-tlm.txt
 MSN DIAG Tlm,              GenericTelemetry.py,     0x8D2,   msn-diag-tlm.txt
