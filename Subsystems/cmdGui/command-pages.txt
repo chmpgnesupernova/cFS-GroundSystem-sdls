@@ -30,6 +30,7 @@ Command Ingest,             CI_LAB_CMD,         0x1884, LE, UdpCommands.py,  127
 Telemetry Output,           TO_LAB_CMD,         0x1880, LE, UdpCommands.py,  127.0.0.1,   1234
 Sample App,                 SAMPLE_APP_CMD,     0x1882, LE, UdpCommands.py,  127.0.0.1,   1234
 MSN App,                    MSN_APP_CMD,        0x18D0, LE, UdpCommands.py,  127.0.0.1,   1234
+Schedule App,               null,               0x1886, LE, ScheduleCommand.py, 127.0.0.1, 1234
 Spare,                                    ,     0x0000, LE, UdpCommands.py,  127.0.0.1,   1234
 Spare,                                    ,     0x0000, LE, UdpCommands.py,  127.0.0.1,   1234
 LEGACY DEFINITIONS,                       ,     0x0000, LE, UdpCommands.py,  127.0.0.1,   1234

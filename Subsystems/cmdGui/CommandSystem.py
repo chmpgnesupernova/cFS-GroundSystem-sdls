@@ -165,7 +165,7 @@ class CommandSystem(QDialog, UiCommandsystemdialog):
             pkt_id = self.tbl_cmd_sys.item(idx, 1).text()
             address = self.tbl_cmd_sys.item(idx, 2).text()
             launch_string = (
-                f'python3 {ROOTDIR}/{cmdClass[0]} '
+                f'python3 {ROOTDIR}/{cmdClass[idx]} '  # each page its own class (Schedule App has its own window)
                 f'--title=\"{cmdPageDesc[idx]}\" --pktid={pkt_id} '
                 f'--file={cmdPageDefFile[idx]} --address=\"{address}\" '
                 f'--port={cmdPagePort[idx]} --endian={cmdPageEndian[idx]}')

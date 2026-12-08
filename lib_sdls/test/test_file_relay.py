@@ -112,6 +112,12 @@ class _Widget:
     def maximum(self):
         return self._max
 
+    def setReadOnly(self, flag):
+        self._read_only = flag
+
+    def isReadOnly(self):
+        return getattr(self, "_read_only", False)
+
     def setEnabled(self, flag):
         self._enabled = flag
 
@@ -120,6 +126,29 @@ class _Widget:
 
     def click(self):
         self.clicked.emit()
+
+
+class _QComboBox(_Widget):
+    currentIndexChanged = _SignalAttr()
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.items, self._index = [], -1
+
+    def addItem(self, text):
+        self.items.append(text)
+        if self._index < 0:
+            self._index = 0
+
+    def currentIndex(self):
+        return self._index
+
+    def currentText(self):
+        return self.items[self._index]
+
+    def setCurrentIndex(self, index):
+        self._index = index
+        self.currentIndexChanged.emit(index)
 
 
 class _QDialog(_Widget):
@@ -165,7 +194,7 @@ def qt_stubs():
     for name in ("QGridLayout", "QGroupBox", "QHBoxLayout", "QLabel", "QLineEdit", "QPlainTextEdit",
                  "QProgressBar", "QPushButton", "QSpinBox", "QVBoxLayout", "QApplication"):
         setattr(qtwidgets, name, type(name, (_Widget,), {}))
-    qtwidgets.QDialog, qtwidgets.QFileDialog = _QDialog, _QFileDialog
+    qtwidgets.QDialog, qtwidgets.QFileDialog, qtwidgets.QComboBox = _QDialog, _QFileDialog, _QComboBox
     pyqt5 = types.ModuleType("PyQt5")
     pyqt5.QtCore, pyqt5.QtWidgets = qtcore, qtwidgets
     zmq = types.ModuleType("zmq")
