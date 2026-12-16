@@ -1,4 +1,4 @@
-"""File windows ("File" in the Command and Telemetry Systems): Subsystems/cmdGui/FileRelayCommand.py (uplink buttons on top,
+"""DATA windows ("DATA" in the Command and Telemetry Systems): Subsystems/cmdGui/FileRelayCommand.py (uplink buttons on top,
 downlink buttons below) and Subsystems/tlmGUI/FileRelayTelemetry.py (Transmit above
 Receive), with lib_sdls/file_relay.py behind them.
 
@@ -7,6 +7,7 @@ press their buttons, check the commands that go out over UDP as TC frames, and f
 relay packets to the telemetry display."""
 
 import contextlib
+import csv
 import json
 import os
 import pathlib
@@ -112,6 +113,12 @@ class _Widget:
     def maximum(self):
         return self._max
 
+    def setReadOnly(self, flag):
+        self._read_only = flag
+
+    def isReadOnly(self):
+        return getattr(self, "_read_only", False)
+
     def setEnabled(self, flag):
         self._enabled = flag
 
@@ -120,6 +127,29 @@ class _Widget:
 
     def click(self):
         self.clicked.emit()
+
+
+class _QComboBox(_Widget):
+    currentIndexChanged = _SignalAttr()
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.items, self._index = [], -1
+
+    def addItem(self, text):
+        self.items.append(text)
+        if self._index < 0:
+            self._index = 0
+
+    def currentIndex(self):
+        return self._index
+
+    def currentText(self):
+        return self.items[self._index]
+
+    def setCurrentIndex(self, index):
+        self._index = index
+        self.currentIndexChanged.emit(index)
 
 
 class _QDialog(_Widget):
@@ -165,7 +195,7 @@ def qt_stubs():
     for name in ("QGridLayout", "QGroupBox", "QHBoxLayout", "QLabel", "QLineEdit", "QPlainTextEdit",
                  "QProgressBar", "QPushButton", "QSpinBox", "QVBoxLayout", "QApplication"):
         setattr(qtwidgets, name, type(name, (_Widget,), {}))
-    qtwidgets.QDialog, qtwidgets.QFileDialog = _QDialog, _QFileDialog
+    qtwidgets.QDialog, qtwidgets.QFileDialog, qtwidgets.QComboBox = _QDialog, _QFileDialog, _QComboBox
     pyqt5 = types.ModuleType("PyQt5")
     pyqt5.QtCore, pyqt5.QtWidgets = qtcore, qtwidgets
     zmq = types.ModuleType("zmq")
@@ -395,8 +425,8 @@ class CommandWindowTest(WindowBase):
         page = self.page
         self.assertEqual(page.btn_dl_start.text(), "DL_START")
         source = CMD_PAGE.read_text()
-        self.assertIn('self.setWindowTitle(gs_instance.title("File"))', source)
-        self.assertIn('self.setWindowTitle(gs_instance.title("File"))', TLM_PAGE.read_text())
+        self.assertIn('self.setWindowTitle(gs_instance.title("DATA"))', source)
+        self.assertIn('self.setWindowTitle(gs_instance.title("DATA"))', TLM_PAGE.read_text())
         # its own row, between the CRC/Refresh grid and the ADD_DEST .. RESEND row
         self.assertLess(source.index("down_layout.addLayout(down)"), source.index("down_layout.addLayout(dl_row)"))
         self.assertLess(source.index("down_layout.addLayout(dl_row)"),
@@ -416,12 +446,22 @@ class CommandWindowTest(WindowBase):
         self.assertIn("full path", page.lbl_status.text())
 
     def test_command_system_opens_the_window(self):
-        with qt_stubs():
-            sys.modules.pop("CommandSystem", None)
-            source = (REPO / "Subsystems" / "cmdGui" / "CommandSystem.py").read_text()
-        self.assertIn('self._open_tool("FileRelayCommand.py", "File")', source)
-        self.assertIn('QPushButton("File", self.layout_widget_3)', source)
-        self.assertIn("self.btn_file_relay", source)
+        # A DATA row right under MESL APP in the page table, not a button above it
+        source = (REPO / "Subsystems" / "cmdGui" / "CommandSystem.py").read_text()
+        self.assertNotIn("btn_file_relay", source)
+        self.assertNotIn('"File"', source)
+        self.assertIn("f'python3 {ROOTDIR}/{cmdClass[idx]} '", source)  # each row its own window
+        with open(REPO / "Subsystems" / "cmdGui" / "command-pages.txt") as f:
+            rows = [[c.strip() for c in r] for r in csv.reader(f, skipinitialspace=True)
+                    if r and not r[0].startswith("#")]
+        names = [r[0] for r in rows]
+        self.assertEqual(names[names.index("MESL APP") + 1], "DATA")
+        (row,) = [r for r in rows if r[0] == "DATA"]
+        self.assertEqual(row[4], "FileRelayCommand.py")
+        # the options the Command System passes to every row
+        args = self.mod.parse_args(['--title="DATA"', "--pktid=0x18c3", "--file=null",
+                                    "--address=10.0.0.5", "--port=1234", "--endian=BE"])
+        self.assertEqual((args.host, args.port), ("10.0.0.5", 1234))
 
 
 class TelemetryWindowTest(WindowBase):
@@ -504,8 +544,8 @@ class TelemetryWindowTest(WindowBase):
 
     def test_listed_in_the_telemetry_pages(self):
         rows = (REPO / "Subsystems" / "tlmGUI" / "telemetry-pages.txt").read_text()
-        self.assertIn("File,                      FileRelayTelemetry.py,   0x8C2,   null", rows)
-        self.assertNotIn("File Relay", rows)
+        self.assertIn("DATA,                      FileRelayTelemetry.py,   0x8C2,   null", rows)
+        self.assertNotIn("File", rows.split("FileRelayTelemetry.py")[0].splitlines()[-1])
 
 
 class TogetherTest(WindowBase):

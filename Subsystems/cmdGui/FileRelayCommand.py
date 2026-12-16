@@ -5,7 +5,7 @@
     Downlink [file on board] DL_START                                 (ask for a file on board)
              ADD_DEST  DONE  REMOVE_DEST  RESEND                      (get a relayed or asked file)
 
-Opened from the Command System main page ("File"). Every command goes through the
+Opened from the Command System main page (the "DATA" row). Every command goes through the
 same SDLP path as the other pages (sdlp_link.encapsulate_tc -> UDP --host:--port).
 DATA sends every chunk of the chosen file, or only the missing ones when the latest relay
 status (File telemetry window) lists gaps for it. DONE and RESEND take the CRC and
@@ -57,7 +57,7 @@ class FileRelayCommand(QDialog):
         self.sender = sender or file_relay.TcSender(host, port)
         self.upload = None
         self.worker = None
-        self.setWindowTitle(gs_instance.title("File"))
+        self.setWindowTitle(gs_instance.title("DATA"))
         self.resize(640, 520)
 
         # --- uplink ---
@@ -339,8 +339,8 @@ class FileRelayCommand(QDialog):
 
 
 def parse_args(argv=None):
-    parser = argparse.ArgumentParser(description="File commands")
-    parser.add_argument("--host", default="127.0.0.1")
+    parser = argparse.ArgumentParser(description="DATA commands")
+    parser.add_argument("--address", "--host", dest="host", default="127.0.0.1")  # --address: Command System row
     parser.add_argument("--port", type=int, default=1234)
     args, _ = parser.parse_known_args(argv)
     return args

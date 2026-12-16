@@ -77,7 +77,15 @@ class SubsystemCommands(QDialog, UiGenericcommanddialog):
     # Generic button press method
     #
     def process_send_button_generic(self, idx):
-        if cmd_item_is_valid[idx]:
+        if cmd_item_is_valid[idx] and param_files[idx].endswith(".py"):
+            # A row whose parameter file is a script opens that window instead, e.g.
+            # MESL APP "SET_RATE (SCH_LAB)" -> ScheduleCommand.py, which sends on its own MID.
+            address = self.command_address_line_edit.text()
+            cmd_args = [sys.executable or "python3", str(ROOTDIR / param_files[idx]),
+                        f"--address={address}", f"--port={page_port}"]
+            print(f"{cmd_desc[idx]} -> {address}:{page_port}")
+            subprocess.Popen(cmd_args)
+        elif cmd_item_is_valid[idx]:
             param_bool = self.check_params(idx)
             address = self.command_address_line_edit.text()
 

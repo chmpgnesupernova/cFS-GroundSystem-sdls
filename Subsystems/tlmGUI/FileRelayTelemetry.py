@@ -8,7 +8,7 @@
                 0x08C3  relay downlink, DestTag from the relay START
                 0x08C0  downlink asked with DL_START, always DestTag 0
 
-Opened from the Telemetry System main page ("File"). Packets come from RoutingService
+Opened from the Telemetry System main page ("DATA"). Packets come from RoutingService
 over zmq, already joined across TM frames. The display writes a small state file
 (lib_sdls/file_relay.state_path) that the File command window reads for DATA (gaps),
 DONE (CRC) and RESEND (missing ranges).
@@ -80,7 +80,7 @@ class FileRelayTelemetry(QDialog):
         self.transmit = None  # last relay status
         self.status_count = 0
         self.segment_counts = {file_rx.TYPE_START: 0, file_rx.TYPE_DATA: 0, file_rx.TYPE_END: 0}
-        self.setWindowTitle(gs_instance.title("File"))
+        self.setWindowTitle(gs_instance.title("DATA"))
         self.resize(640, 720)
 
         # --- Transmit (0x08C2) ---

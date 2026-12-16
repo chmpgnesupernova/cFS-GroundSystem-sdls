@@ -1,6 +1,6 @@
-"""MSN_APP command page and telemetry pages.
+"""MSN_APP command page and telemetry pages (shown as MESL APP in the GUI).
 
-Commands: the MSN App page (command-pages.txt, CommandFiles/MSN_APP_CMD, ParameterFiles) must
+Commands: the MESL APP page (command-pages.txt, CommandFiles/MSN_APP_CMD, ParameterFiles) must
 produce exactly the example packets in msn_app/README.md section 3. The parameter string is
 built the way Parameter.py builds it from the parameter table.
 
@@ -15,10 +15,14 @@ import os
 import pathlib
 import pickle
 import struct
+import sys
 import unittest
 
 import test_telemetry_gui as tg
 from test_groundsystem import REPO
+
+sys.path.insert(0, str(REPO / "lib_sdls"))
+import app_status  # noqa: E402
 
 CMD_DIR = REPO / "Subsystems" / "cmdGui"
 TEST_INSTANCE = "1299"  # own OffsetData file, so the shared /tmp/OffsetData is not touched
@@ -104,7 +108,8 @@ class MsnCommandPageTest(unittest.TestCase):
         return bytes(mcu.packet)
 
     def test_every_button_matches_the_readme_packet(self):
-        self.assertEqual(self.labels, [c[0] for c in self.CASES])
+        # SET_RATE (SCH_LAB) opens its own window (test_schedule_app); every other row sends 0x18D0
+        self.assertEqual(self.labels, [c[0] for c in self.CASES] + ["SET_RATE (SCH_LAB)"])
         for label, values, expected in self.CASES:
             with self.subTest(button=label):
                 self.assertEqual(self.packet(label, values).hex(), expected.hex())
@@ -153,19 +158,19 @@ class MsnTelemetryPageTest(unittest.TestCase):
 
     def test_hk(self):
         payload = struct.pack("<BBBxfiii", 3, 1, 1, 75.0, 50, -20, 1)
-        self.assertEqual(self.show("MSN HK Tlm", 0x08D0, payload), {
+        self.assertEqual(self.show("MESL HK Tlm", 0x08D0, payload), {
             "Command Counter": "3", "Error Counter": "1", "Temp Status": "HIGH",
             "Temperature (C last read)": "75.0", "TEMP_HIGH (C)": "50", "TEMP_LOW (C)": "-20",
             "TEMP_PERIOD (HK requests)": "1"})
 
     def test_temp(self):
         payload = struct.pack("<fB3xI", 21.5, 0, 12)
-        self.assertEqual(self.show("MSN TEMP Tlm", 0x08D1, payload), {
+        self.assertEqual(self.show("MESL TEMP Tlm", 0x08D1, payload), {
             "Temperature (C)": "21.5", "Status": "NORMAL", "Sample Count": "12"})
 
     def test_diag(self):
         payload = struct.pack("<5BB2xI", 0, 1, 0, 0, 0, 1, 4)
-        self.assertEqual(self.show("MSN DIAG Tlm", 0x08D2, payload), {
+        self.assertEqual(self.show("MESL DIAG Tlm", 0x08D2, payload), {
             "Temperature file read": "PASS", "Temperature in limits": "FAIL",
             "Param file matches": "PASS", "Essential apps in startup script": "PASS",
             "Essential apps running": "PASS", "Fail Count": "1", "Run Count": "4"})
@@ -174,11 +179,12 @@ class MsnTelemetryPageTest(unittest.TestCase):
         # bytes after the first NUL are not part of the name (C strncpy may leave old text there)
         payload = (b"SAMPLE_APP\0junk".ljust(20, b"\0")
                    + struct.pack("<BB2xIIII", 1, 2, 50, 16384, 321, 0))
-        table = self.show("MSN APP_STATUS Tlm", 0x08D3, payload)
-        self.assertEqual(table, {
-            "App Name": "SAMPLE_APP",  # NUL padding is not shown
-            "Running": "YES", "Startup": "DISABLED", "Priority": "50", "Stack Size": "16384",
-            "Execution Counter": "321", "Child Tasks": "0"})
+        # shown by the STATUS window (test_status_page), decoded by lib_sdls/app_status.py
+        status = app_status.parse(tlm(0x08D3, payload))
+        self.assertEqual({k: status[k] for k in ("AppName",) + app_status.FIELDS}, {
+            "AppName": "SAMPLE_APP",  # NUL padding is not shown
+            "Running": "YES", "Startup": "DISABLED", "Priority": 50, "StackSize": 16384,
+            "ExecutionCounter": 321, "ChildTasks": 0})
 
 
 if __name__ == "__main__":

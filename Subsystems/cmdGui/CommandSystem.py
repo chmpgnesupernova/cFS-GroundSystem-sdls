@@ -77,14 +77,9 @@ class CommandSystem(QDialog, UiCommandsystemdialog):
             "Type every SPP field in hex and send it to the TC target IP")
         self.btn_handcraft.setAutoDefault(False)
         self.btn_handcraft.clicked.connect(self.open_handcraft)
-        self.btn_file_relay = QPushButton("File", self.layout_widget_3)
-        self.btn_file_relay.setToolTip(
-            "Send a file to relay, ask for a file on board, get a file (TC target IP)")
-        self.btn_file_relay.setAutoDefault(False)
-        self.btn_file_relay.clicked.connect(self.open_file_relay)
         for pos, widget in enumerate(
                 (self.lbl_target_ip, self.edit_target_ip, self.btn_target_ip,
-                 self.btn_handcraft, self.btn_file_relay)):
+                 self.btn_handcraft)):
             layout.insertWidget(pos, widget)
 
         # Enter in the IP field applies it (and must not hit Close).
@@ -98,12 +93,6 @@ class CommandSystem(QDialog, UiCommandsystemdialog):
     #
     def open_handcraft(self):
         return self._open_tool("HandcraftCommand.py", "Handcraft TC")
-
-    #
-    # 'File' button: file relay uplink, downlink START and the downlink commands
-    #
-    def open_file_relay(self):
-        return self._open_tool("FileRelayCommand.py", "File")
 
     def _open_tool(self, script_name, title):
         host = self.target_ip or "127.0.0.1"
@@ -165,7 +154,7 @@ class CommandSystem(QDialog, UiCommandsystemdialog):
             pkt_id = self.tbl_cmd_sys.item(idx, 1).text()
             address = self.tbl_cmd_sys.item(idx, 2).text()
             launch_string = (
-                f'python3 {ROOTDIR}/{cmdClass[0]} '
+                f'python3 {ROOTDIR}/{cmdClass[idx]} '  # each row its own window (DATA: FileRelayCommand.py)
                 f'--title=\"{cmdPageDesc[idx]}\" --pktid={pkt_id} '
                 f'--file={cmdPageDefFile[idx]} --address=\"{address}\" '
                 f'--port={cmdPagePort[idx]} --endian={cmdPageEndian[idx]}')
