@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
-"""STATUS: the APP_STATUS answers (0x08D3) of every cFS app, counted per app.
+"""STATUS: which cFS apps run, from the APP_STATUS answers (0x08D3), one row per app.
 
-    App button   cFE name (MSN_APP shown as MESL_APP); opens that app's detail window
-    Packets      APP_STATUS packets received for the app since the window opened
-    Last         ground time of the latest one
-    Running      NO / YES, Startup  NOT IN SCRIPT / ENABLED / DISABLED (latest packet)
+The window looks like the Telemetry System main page (UiTelemetrysystemdialog):
 
-A packet is put under the AppName it carries, so one window follows every app. An
-AppName that is not in the list (e.g. a name typed by mistake) gets its own row at the
-bottom. The detail window shows the latest packet field by field, its bytes, and every
-packet received for the app, newest first.
+    App            ES, EVS, SB, TBL, TIME, CI_LAB_APP, TO_LAB_APP, SCH_LAB_APP, MESL_APP, DATA
+    Running        YES / NO from the latest APP_STATUS of the app, "-" before the first one
+    Packet Count   APP_STATUS packets received for the app since the window opened
+    Display Page   the app's page (also a click on the row)
 
-APP_STATUS only comes as the answer to MESL APP GET_APP_STATUS (Command System, MESL APP
-page). Opened from the Telemetry System main page ("STATUS").
+A packet is put under the AppName it carries; a name that is not listed (e.g. one typed by
+mistake) gets its own row at the bottom. The app page looks like a Generic Telemetry page
+(UiGenerictelemetrydialog): Telemetry Point Label / Value of the latest APP_STATUS, Packet ID
+0x08D3 and its Sequence Count, updated as packets come.
+
+APP_STATUS only comes as the answer to MESL APP GET_APP_STATUS (Command System, MESL APP page),
+asked with the cFE name (CFE_ES, MSN_APP, FILE_DL, ...). Opened from the Telemetry System main
+page ("STATUS").
 """
 
 import argparse
@@ -22,18 +25,30 @@ from pathlib import Path
 
 import zmq
 from PyQt5.QtCore import QThread, pyqtSignal
-from PyQt5.QtWidgets import (QApplication, QDialog, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
-                             QPlainTextEdit, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout)
+from PyQt5.QtWidgets import QApplication, QDialog, QHeaderView, QPushButton, QTableWidgetItem
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # the Ui* layouts next to this file
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib_sdls"))
+from UiGenerictelemetrydialog import UiGenerictelemetrydialog  # noqa: E402
+from UiTelemetrysystemdialog import UiTelemetrysystemdialog  # noqa: E402
+
 import app_status  # noqa: E402
 import gs_instance  # noqa: E402
 
-HISTORY_COLUMNS = ("Time", "Seq") + app_status.FIELDS
+COL_APP, COL_RUNNING, COL_COUNT, COL_PAGE = range(4)
 
-
-def stamp(t):
-    return time.strftime("%H:%M:%S", time.localtime(t))
+# Telemetry Point Label -> value of the latest APP_STATUS (as msn-app-status-tlm.txt names them)
+POINTS = (
+    ("App Name", lambda s: s["AppName"]),
+    ("Running", lambda s: s["Running"]),
+    ("Startup", lambda s: s["Startup"]),
+    ("Priority", lambda s: s["Priority"]),
+    ("Stack Size", lambda s: s["StackSize"]),
+    ("Execution Counter", lambda s: s["ExecutionCounter"]),
+    ("Child Tasks", lambda s: s["ChildTasks"]),
+    ("Packets Received", None),
+    ("Last Received", lambda s: time.strftime("%H:%M:%S", time.localtime(s["time"]))),
+)
 
 
 class StatusReceiver(QThread):
@@ -57,107 +72,66 @@ class StatusReceiver(QThread):
                     self.packet.emit(datagram)
 
 
-class StatusDetail(QDialog):
-    """One app: the latest APP_STATUS field by field, and every one received."""
+class StatusDetail(QDialog, UiGenerictelemetrydialog):
+    """One app, in the Generic Telemetry page layout: the latest APP_STATUS point by point."""
 
     def __init__(self, app_name, log, parent=None):
         super().__init__(parent)
+        self.setupUi(self)
         self.app_name, self.log = app_name, log
-        self.setWindowTitle(gs_instance.title(f"STATUS: {app_status.display_name(app_name)}"))
-        self.resize(760, 460)
-
-        self.lbl_count = QLabel()
-        self.values = {}
-        grid = QGridLayout()
-        grid.addWidget(QLabel("App"), 0, 0)
-        grid.addWidget(QLabel(f"{app_status.display_name(app_name)}  (AppName {app_name})"), 0, 1)
-        grid.addWidget(QLabel("Packets"), 1, 0)
-        grid.addWidget(self.lbl_count, 1, 1)
-        for row, name in enumerate(("Received",) + app_status.FIELDS, start=2):
-            self.values[name] = QLabel("-")
-            grid.addWidget(QLabel(name), row, 0)
-            grid.addWidget(self.values[name], row, 1)
-        latest_box = QGroupBox("Latest APP_STATUS (0x08D3)")
-        latest_box.setLayout(grid)
-
-        self.raw = QPlainTextEdit()
-        self.raw.setReadOnly(True)
-        self.raw.setMaximumHeight(60)
-        raw_box = QGroupBox("Latest packet bytes")
-        QVBoxLayout(raw_box).addWidget(self.raw)
-
-        self.history = QTableWidget(0, len(HISTORY_COLUMNS))
-        self.history.setHorizontalHeaderLabels(HISTORY_COLUMNS)
-        self.history.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
-        self.history.setEditTriggers(QTableWidget.NoEditTriggers)
-        history_box = QGroupBox("Every APP_STATUS received, newest first")
-        QVBoxLayout(history_box).addWidget(self.history)
-
-        self.btn_close = QPushButton("Close")
-        self.btn_close.setAutoDefault(False)
-        self.btn_close.clicked.connect(self.close)
-        bottom = QHBoxLayout()
-        bottom.addStretch(1)
-        bottom.addWidget(self.btn_close)
-
-        layout = QVBoxLayout(self)
-        layout.addWidget(latest_box)
-        layout.addWidget(raw_box)
-        layout.addWidget(history_box, 1)
-        layout.addLayout(bottom)
+        title = f"STATUS {app_status.display_name(app_name)}"
+        self.setWindowTitle(gs_instance.title(title))
+        self.sub_system_line_edit.setText(app_status.display_name(app_name))
+        self.packet_id.display(hex(app_status.APP_STATUS_TLM_MID))
+        tbl = self.tbl_telemetry
+        for row, (label, _) in enumerate(POINTS):
+            tbl.insertRow(row)
+            tbl.setItem(row, 0, QTableWidgetItem(label))
+            tbl.setItem(row, 1, QTableWidgetItem("-"))
+        tbl.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        tbl.verticalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.refresh()
 
+    def value(self, label):
+        row = [p[0] for p in POINTS].index(label)
+        return self.tbl_telemetry.item(row, 1).text()
+
     def refresh(self):
-        records = self.log.records.get(self.app_name, [])
-        self.lbl_count.setText(str(len(records)))
-        latest = records[-1] if records else None
+        latest = self.log.latest(self.app_name)
+        count = self.log.count(self.app_name)
+        for row, (label, get) in enumerate(POINTS):
+            if get is None:
+                text = str(count)
+            elif latest is None:
+                text = "-"
+            else:
+                text = str(get(latest))
+            self.tbl_telemetry.item(row, 1).setText(text)
         if latest is not None:
-            self.values["Received"].setText(stamp(latest["time"]))
-            for name in app_status.FIELDS:
-                self.values[name].setText(str(latest[name]))
-            self.raw.setPlainText(latest["raw"].hex(" "))
-        self.history.setRowCount(len(records))
-        for row, record in enumerate(reversed(records)):
-            cells = (stamp(record["time"]), record["seq"]) + tuple(record[n] for n in app_status.FIELDS)
-            for col, value in enumerate(cells):
-                self.history.setItem(row, col, QTableWidgetItem(str(value)))
+            self.sequence_count.setValue(latest["seq"])
 
 
-class StatusTelemetry(QDialog):
+class StatusTelemetry(QDialog, UiTelemetrysystemdialog):
 
     def __init__(self, listen=True, parent=None):
         super().__init__(parent)
+        self.setupUi(self)
         self.log = app_status.StatusLog()
         self.details = {}
+        self.rows = []  # cFE name of each table row
         self.setWindowTitle(gs_instance.title("STATUS"))
-        self.resize(620, 360)
-
-        self.grid = QGridLayout()
-        for col, head in enumerate(("App", "Packets", "Last", "Running", "Startup")):
-            self.grid.addWidget(QLabel(f"<b>{head}</b>"), 0, col)
-        self.buttons, self.cells = {}, {}
+        self.resize(500, 520)
+        self.label.setText("cFS App Status (APP_STATUS 0x08D3)")
+        self.label_6.setText("STATUS Packets Received")
+        self.label_2.setText("Apps (GET_APP_STATUS: Command System, MESL APP)")
+        tbl = self.tbl_tlm_sys
+        for col, text in ((COL_APP, "App"), (COL_RUNNING, "Running"), (COL_COUNT, "Packet Count")):
+            tbl.horizontalHeaderItem(col).setText(text)
         for name in app_status.APPS:
             self._add_row(name)
-        apps_box = QGroupBox(f"APP_STATUS ({hex(app_status.APP_STATUS_TLM_MID)}) per app: click an app for details")
-        apps_box.setLayout(self.grid)
-
-        self.lbl_total = QLabel()
-        hint = QLabel("APP_STATUS is the answer to GET_APP_STATUS (Command System, MESL APP page).")
-        hint.setWordWrap(True)
-        self.btn_close = QPushButton("Close")
-        self.btn_close.setAutoDefault(False)
-        self.btn_close.clicked.connect(self.close)
-        bottom = QHBoxLayout()
-        bottom.addWidget(self.lbl_total)
-        bottom.addStretch(1)
-        bottom.addWidget(self.btn_close)
-
-        layout = QVBoxLayout(self)
-        layout.addWidget(apps_box)
-        layout.addWidget(hint)
-        layout.addStretch(1)
-        layout.addLayout(bottom)
-        self._show_total()
+        tbl.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        tbl.horizontalHeader().setStretchLastSection(True)
+        tbl.cellClicked.connect(lambda row, _col: self.open_detail(self.rows[row]))
 
         self.thread = None
         if listen:
@@ -166,33 +140,33 @@ class StatusTelemetry(QDialog):
             self.thread.start()
 
     def _add_row(self, name):
-        row = len(self.buttons) + 1
-        button = QPushButton(app_status.display_name(name))
+        tbl = self.tbl_tlm_sys
+        row = tbl.rowCount()
+        tbl.insertRow(row)
+        for col, text in ((COL_APP, app_status.display_name(name)), (COL_RUNNING, "-"), (COL_COUNT, "0")):
+            item = QTableWidgetItem(text)
+            item.setToolTip(f"cFE name {name}")
+            tbl.setItem(row, col, item)
+        button = QPushButton("Display Page")
         button.setAutoDefault(False)
-        button.setToolTip(f"APP_STATUS received for {name}")
         button.clicked.connect(lambda _=False, n=name: self.open_detail(n))
-        cells = {key: QLabel(text) for key, text in
-                 (("count", "0"), ("last", "-"), ("running", "-"), ("startup", "-"))}
-        for col, widget in enumerate((button, cells["count"], cells["last"], cells["running"], cells["startup"])):
-            self.grid.addWidget(widget, row, col)
-        self.buttons[name], self.cells[name] = button, cells
+        tbl.setCellWidget(row, COL_PAGE, button)
+        self.rows.append(name)
 
-    def _show_total(self):
-        self.lbl_total.setText(f"APP_STATUS packets: {self.log.total()}")
+    def cell(self, name, col):
+        return self.tbl_tlm_sys.item(self.rows.index(name), col).text()
 
     def handle_packet(self, packet):
         status = app_status.parse(packet)
         if status is None:
             return None
         name = self.log.add(status)
-        if name not in self.cells:
+        if name not in self.rows:
             self._add_row(name)
-        cells = self.cells[name]
-        cells["count"].setText(str(self.log.count(name)))
-        cells["last"].setText(stamp(status["time"]))
-        cells["running"].setText(status["Running"])
-        cells["startup"].setText(status["Startup"])
-        self._show_total()
+        row = self.rows.index(name)
+        self.tbl_tlm_sys.item(row, COL_RUNNING).setText(status["Running"])
+        self.tbl_tlm_sys.item(row, COL_COUNT).setText(str(self.log.count(name)))
+        self.packet_count.setValue(self.log.total())
         if name in self.details:
             self.details[name].refresh()
         return name

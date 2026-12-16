@@ -12,8 +12,8 @@ Layout from cFS apps/mission_app (msn_app_msg.h, README section 4), payload litt
     48-51  ExecutionCounter
     52-55  ChildTasks
 
-The satellite app is MSN_APP; the ground shows it as MESL_APP (display only: the name in
-the packet and the name typed into GET_APP_STATUS stay MSN_APP).
+Names are shown as DISPLAY_NAMES gives them (MSN_APP as MESL_APP, FILE_DL as DATA, CFE_ES as
+ES, ...); the name in the packet and the one typed into GET_APP_STATUS stay the cFE name.
 """
 
 import struct
@@ -22,9 +22,13 @@ import time
 APP_STATUS_TLM_MID = 0x08D3
 PACKET_SIZE = 56
 
-# cFS apps the STATUS window lists from the start (cFE names, as in the startup script).
-APPS = ("CI_LAB_APP", "TO_LAB_APP", "SCH_LAB_APP", "MSN_APP", "SAMPLE_APP", "BLINKY_APP", "FILE_DL")
-DISPLAY_NAMES = {"MSN_APP": "MESL_APP"}
+# cFS apps the STATUS window lists from the start, by cFE name (the name GET_APP_STATUS takes
+# and the packet carries): the cFE core services, then the apps of the startup script.
+APPS = ("CFE_ES", "CFE_EVS", "CFE_SB", "CFE_TBL", "CFE_TIME",
+        "CI_LAB_APP", "TO_LAB_APP", "SCH_LAB_APP", "MSN_APP", "FILE_DL")
+# What the ground shows instead (display only)
+DISPLAY_NAMES = {"CFE_ES": "ES", "CFE_EVS": "EVS", "CFE_SB": "SB", "CFE_TBL": "TBL", "CFE_TIME": "TIME",
+                 "MSN_APP": "MESL_APP", "FILE_DL": "DATA"}
 
 RUNNING = ("NO", "YES")
 STARTUP = ("NOT IN SCRIPT", "ENABLED", "DISABLED")

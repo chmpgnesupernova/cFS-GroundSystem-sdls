@@ -55,9 +55,10 @@ class AppStatusTest(unittest.TestCase):
         self.assertIn("NO_SUCH_APP", log.records)
 
     def test_mesl_is_a_display_name_only(self):
-        self.assertEqual(app_status.display_name("MSN_APP"), "MESL_APP")
-        self.assertEqual(app_status.display_name("FILE_DL"), "FILE_DL")
+        self.assertEqual([app_status.display_name(n) for n in ("MSN_APP", "FILE_DL", "CFE_SB", "TO_LAB_APP")],
+                         ["MESL_APP", "DATA", "SB", "TO_LAB_APP"])
         self.assertIn("MSN_APP", app_status.APPS)  # the name the satellite puts in the packet
+        self.assertFalse({"SAMPLE_APP", "BLINKY_APP"} & set(app_status.APPS))
 
 
 class StatusListedTest(unittest.TestCase):
@@ -87,46 +88,59 @@ class StatusWindowTest(RealQtTest):
         self.page = mod.StatusTelemetry(listen=False)
         self.addCleanup(self.page.deleteLater)
 
-    def test_one_button_per_app(self):
-        self.assertEqual([b.text() for b in self.page.buttons.values()],
-                         ["CI_LAB_APP", "TO_LAB_APP", "SCH_LAB_APP", "MESL_APP", "SAMPLE_APP", "BLINKY_APP",
-                          "FILE_DL"])
+    def column(self, col):
+        tbl = self.page.tbl_tlm_sys
+        return [tbl.item(row, col).text() for row in range(tbl.rowCount())]
+
+    def test_table_like_the_telemetry_system(self):
+        tbl = self.page.tbl_tlm_sys
+        self.assertEqual([tbl.horizontalHeaderItem(c).text() for c in range(3)], ["App", "Running", "Packet Count"])
+        self.assertEqual(self.column(0), ["ES", "EVS", "SB", "TBL", "TIME", "CI_LAB_APP", "TO_LAB_APP",
+                                          "SCH_LAB_APP", "MESL_APP", "DATA"])
+        self.assertEqual(set(self.column(1)), {"-"})
+        self.assertEqual(tbl.cellWidget(0, 3).text(), "Display Page")
         self.assertEqual(self.page.windowTitle().split(" [")[0], "STATUS")
 
-    def test_counts_per_app_name(self):
+    def test_running_and_count_per_app_name(self):
         page = self.page
-        for name in ("MSN_APP", "MSN_APP", "TO_LAB_APP"):
+        for name in ("MSN_APP", "MSN_APP", "CFE_ES"):
             page.handle_packet(status_packet(name))
-        page.handle_packet(status_packet("SAMPLE_APP", startup=2))
-        self.assertEqual(page.cells["MSN_APP"]["count"].text(), "2")
-        self.assertEqual(page.cells["TO_LAB_APP"]["count"].text(), "1")
-        self.assertEqual(page.cells["CI_LAB_APP"]["count"].text(), "0")
-        self.assertEqual(page.cells["SAMPLE_APP"]["startup"].text(), "DISABLED")
-        self.assertEqual(page.lbl_total.text(), "APP_STATUS packets: 4")
+        page.handle_packet(status_packet("FILE_DL", running=0, startup=2))
+        self.assertEqual((page.cell("MSN_APP", 1), page.cell("MSN_APP", 2)), ("YES", "2"))
+        self.assertEqual((page.cell("CFE_ES", 1), page.cell("CFE_ES", 2)), ("YES", "1"))
+        self.assertEqual((page.cell("FILE_DL", 1), page.cell("FILE_DL", 2)), ("NO", "1"))
+        self.assertEqual((page.cell("CI_LAB_APP", 1), page.cell("CI_LAB_APP", 2)), ("-", "0"))
+        self.assertEqual(page.packet_count.value(), 4)
         self.assertIsNone(page.handle_packet(b"\x08\xd0" + bytes(60)))  # not APP_STATUS
 
     def test_unknown_app_gets_its_own_row(self):
-        page = self.page
-        page.handle_packet(status_packet("NO_SUCH_APP", running=0, startup=0))
-        self.assertEqual(page.buttons["NO_SUCH_APP"].text(), "NO_SUCH_APP")
-        self.assertEqual(page.cells["NO_SUCH_APP"]["running"].text(), "NO")
+        self.page.handle_packet(status_packet("NO_SUCH_APP", running=0, startup=0))
+        self.assertEqual(self.column(0)[-1], "NO_SUCH_APP")
+        self.assertEqual(self.page.cell("NO_SUCH_APP", 1), "NO")
 
-    def test_app_button_opens_the_detail(self):
+    def test_app_page_like_a_generic_telemetry_page(self):
         page = self.page
         page.handle_packet(status_packet("MSN_APP", priority=95, executions=21, seq=3))
-        page.buttons["MSN_APP"].click()
+        page.tbl_tlm_sys.cellWidget(page.rows.index("MSN_APP"), 3).click()
         detail = page.details["MSN_APP"]
         self.assertTrue(detail.isVisible())
-        self.assertEqual(detail.windowTitle().split(" [")[0], "STATUS: MESL_APP")
-        self.assertEqual((detail.lbl_count.text(), detail.values["Priority"].text(),
-                          detail.values["ExecutionCounter"].text()), ("1", "95", "21"))
-        self.assertTrue(detail.raw.toPlainText().startswith("08 d3 c0 03"))
-        page.handle_packet(status_packet("MSN_APP", executions=25, seq=4))  # open detail follows
-        self.assertEqual(detail.history.rowCount(), 2)
-        self.assertEqual(detail.history.item(0, 1).text(), "4")  # newest first
-        self.assertEqual(detail.values["ExecutionCounter"].text(), "25")
-        page.buttons["MSN_APP"].click()
-        self.assertEqual(len(page.details), 1)  # the same window again
+        tbl = detail.tbl_telemetry
+        self.assertEqual([tbl.horizontalHeaderItem(c).text() for c in range(2)],
+                         ["Telemetry Point Label", "Telemetry Point Value"])
+        self.assertEqual(detail.sub_system_line_edit.text(), "MESL_APP")
+        self.assertEqual(detail.sequence_count.value(), 3)
+        self.assertEqual((detail.value("App Name"), detail.value("Running"), detail.value("Priority"),
+                          detail.value("Execution Counter"), detail.value("Packets Received")),
+                         ("MSN_APP", "YES", "95", "21", "1"))
+        page.handle_packet(status_packet("MSN_APP", executions=25, seq=4))  # the open page follows
+        self.assertEqual((detail.value("Execution Counter"), detail.value("Packets Received")), ("25", "2"))
+        page.tbl_tlm_sys.cellClicked.emit(page.rows.index("MSN_APP"), 0)  # a click on the row: same page
+        self.assertEqual(len(page.details), 1)
+
+    def test_app_page_before_any_packet(self):
+        detail = self.page.open_detail("CFE_EVS")
+        self.assertEqual(detail.sub_system_line_edit.text(), "EVS")
+        self.assertEqual((detail.value("Running"), detail.value("Packets Received")), ("-", "0"))
 
 
 class SetRateButtonTest(RealQtTest):
