@@ -80,8 +80,7 @@ APPS = [
 ]
 BY_TLM_MID = {a.tlm_mid: a for a in APPS}
 
-# Every app of the startup script and the cFE core, in the STATUS window's order, for the HK Rate
-# page. Not settable: rate 0 (see above). tlm_mid None: the app has no HK.
+# Every app of the startup script and the cFE core for the HK Rate page, the settable ones last. Not settable: rate 0 (see above). tlm_mid None: the app has no HK.
 _SCHEDULED = {a.name: a for a in APPS}
 HK_APPS = [
     App("ES", 0x1808, 0x0800, 0, settable=False),
@@ -90,11 +89,12 @@ HK_APPS = [
     App("TBL", 0x180C, 0x0804, 0, settable=False),
     App("TIME", 0x180D, 0x0805, 0, settable=False),
     App("SAMPLE_APP", 0x1883, 0x0883, 0, settable=False),
-    _SCHEDULED["CI_LAB"],
-    _SCHEDULED["TO_LAB"],
     App("SCH_LAB", None, None, 0, settable=False),
     App("BLINKY", 0x18B2, 0x08B3, 0, settable=False),
     App("DATA", None, None, 0, settable=False),
+    # the ones SET_RATE can change, last
+    _SCHEDULED["CI_LAB"],
+    _SCHEDULED["TO_LAB"],
     _SCHEDULED["MESL APP"],
 ]
 

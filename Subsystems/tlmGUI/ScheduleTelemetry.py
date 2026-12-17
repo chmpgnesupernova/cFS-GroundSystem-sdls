@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """HK Rate: every app's HK and the rate SCH_LAB asks for it, in one table.
 
-    APP            ES, EVS, SB, TBL, TIME, SAMPLE_APP, CI_LAB, TO_LAB, SCH_LAB, BLINKY, DATA, MESL APP
-                   (lib_sdls/sch_lab.HK_APPS)
+    APP            ES, EVS, SB, TBL, TIME, SAMPLE_APP, SCH_LAB, BLINKY, DATA, then the ones SET_RATE
+                   can change: CI_LAB, TO_LAB, MESL APP (lib_sdls/sch_lab.HK_APPS)
     HK MID         the app's HK telemetry MID ("none": the app has no HK)
     Default Rate   seconds between HK requests in SCH_LAB's schedule table (sch_lab_table.c)
     Set Rate       the rate last sent with SET_RATE from this ground station (MESL APP command

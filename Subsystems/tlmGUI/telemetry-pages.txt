@@ -12,11 +12,11 @@
 #
 Event Messages,            EventMessage.py,         0x808,   null
 DATA,                      FileRelayTelemetry.py,   0x8C2,   null
-MESL HK Tlm,               GenericTelemetry.py,     0x8D0,   msn-hk-tlm.txt
 HK Rate,                   ScheduleTelemetry.py,    0x8D0,   null
+STATUS,                    StatusTelemetry.py,      0x8D3,   null
+MESL HK Tlm,               GenericTelemetry.py,     0x8D0,   msn-hk-tlm.txt
 MESL TEMP Tlm,             GenericTelemetry.py,     0x8D1,   msn-temp-tlm.txt
 MESL DIAG Tlm,             GenericTelemetry.py,     0x8D2,   msn-diag-tlm.txt
-STATUS,                    StatusTelemetry.py,      0x8D3,   null
 ES HK Tlm,                 GenericTelemetry.py,     0x800,   cfe-es-hk-tlm.txt
 EVS HK Tlm,                GenericTelemetry.py,     0x801,   cfe-evs-hk-tlm.txt
 SB HK Tlm,                 GenericTelemetry.py,     0x803,   cfe-sb-hk-tlm.txt

@@ -149,8 +149,8 @@ class RatesFileTest(unittest.TestCase):
 
     def test_every_app_listed_only_the_schedule_table_settable(self):
         self.assertEqual([a.name for a in sch_lab.HK_APPS],
-                         ["ES", "EVS", "SB", "TBL", "TIME", "SAMPLE_APP", "CI_LAB", "TO_LAB", "SCH_LAB", "BLINKY",
-                          "DATA", "MESL APP"])
+                         ["ES", "EVS", "SB", "TBL", "TIME", "SAMPLE_APP", "SCH_LAB", "BLINKY", "DATA",
+                          "CI_LAB", "TO_LAB", "MESL APP"])  # the settable ones last
         self.assertEqual([a.name for a in sch_lab.HK_APPS if a.settable], ["CI_LAB", "TO_LAB", "MESL APP"])
         self.assertTrue(all(a.default_rate == 0 for a in sch_lab.HK_APPS if not a.settable))
 

@@ -66,8 +66,8 @@ class StatusListedTest(unittest.TestCase):
     def test_status_row_instead_of_the_app_status_page(self):
         pages = rows(TLM_DIR / "telemetry-pages.txt")
         names = [r[0] for r in pages]
-        self.assertEqual(names[names.index("DATA") + 1:names.index("STATUS") + 1],
-                         ["MESL HK Tlm", "HK Rate", "MESL TEMP Tlm", "MESL DIAG Tlm", "STATUS"])
+        self.assertEqual(names[names.index("DATA"):names.index("DATA") + 6],
+                         ["DATA", "HK Rate", "STATUS", "MESL HK Tlm", "MESL TEMP Tlm", "MESL DIAG Tlm"])
         (row,) = [r for r in pages if r[0] == "STATUS"]
         self.assertEqual(row[1:], ["StatusTelemetry.py", "0x8D3", "null"])
         self.assertFalse([n for n in names if "MSN" in n or n == "File"])
