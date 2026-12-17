@@ -10,9 +10,21 @@ SCH_LAB has no telemetry of its own and answers SET_RATE only on the satellite c
 ("SCH Lab: MID 0x18D1 rate 2 s set" / "... rejected"). On the ground the answer is the app's
 HK arriving at the new rate. Only apps in its schedule table (APPS) can be changed; rates are
 back to the defaults after a cFS restart.
+
+Every other app (HK_APPS, settable False) is not in the table: the cFE core HK and the
+SAMPLE_APP / BLINKY HK entries are commented out in sch_lab_table.c, so SCH_LAB never asks for
+their HK and refuses SET_RATE for them ("rejected"); SCH_LAB and FILE_DL have no HK at all.
+The ground shows their rate as 0.
+
+The rate last set from this ground station is kept in a small JSON file (rates_path) that
+the SET_RATE window writes and the HK Rate page reads.
 """
 
+import json
+import os
 import struct
+import tempfile
+from pathlib import Path
 
 import file_rx
 
@@ -22,9 +34,9 @@ MAX_RATE = 3600
 
 
 class App:
-    def __init__(self, name, request_mid, tlm_mid, default_rate, decode):
+    def __init__(self, name, request_mid, tlm_mid, default_rate, decode=None, settable=True):
         self.name, self.request_mid, self.tlm_mid = name, request_mid, tlm_mid
-        self.default_rate, self.decode = default_rate, decode
+        self.default_rate, self.decode, self.settable = default_rate, decode, settable
 
 
 def _u8(p, i):
@@ -67,6 +79,50 @@ APPS = [
     App("MESL APP", 0x18D1, 0x08D0, 4, _mission_app),
 ]
 BY_TLM_MID = {a.tlm_mid: a for a in APPS}
+
+# Every app of the startup script and the cFE core, in the STATUS window's order, for the HK Rate
+# page. Not settable: rate 0 (see above). tlm_mid None: the app has no HK.
+_SCHEDULED = {a.name: a for a in APPS}
+HK_APPS = [
+    App("ES", 0x1808, 0x0800, 0, settable=False),
+    App("EVS", 0x1809, 0x0801, 0, settable=False),
+    App("SB", 0x180B, 0x0803, 0, settable=False),
+    App("TBL", 0x180C, 0x0804, 0, settable=False),
+    App("TIME", 0x180D, 0x0805, 0, settable=False),
+    App("SAMPLE_APP", 0x1883, 0x0883, 0, settable=False),
+    _SCHEDULED["CI_LAB"],
+    _SCHEDULED["TO_LAB"],
+    App("SCH_LAB", None, None, 0, settable=False),
+    App("BLINKY", 0x18B2, 0x08B3, 0, settable=False),
+    App("DATA", None, None, 0, settable=False),
+    _SCHEDULED["MESL APP"],
+]
+
+
+def rates_path():
+    """Per user and per ground station instance (TM port)."""
+    import gs_instance  # noqa: PLC0415
+
+    port = gs_instance.tm_port()
+    suffix = "" if port == gs_instance.DEFAULT_PORT else f"-{port}"
+    return Path(os.environ.get("GS_SCH_RATES") or Path(tempfile.gettempdir()) / f"gs_sch_rates_{os.getuid()}{suffix}.json")
+
+
+def read_rates(path=None):
+    """{request MID: rate} set from the ground since the satellite started (as far as we know)."""
+    try:
+        return {int(k, 16): v for k, v in json.loads(Path(path or rates_path()).read_text()).items()}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def record_rate(request_mid, rate, path=None):
+    path = Path(path or rates_path())
+    rates = read_rates(path)
+    rates[request_mid] = rate
+    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps({f"0x{k:04X}": v for k, v in rates.items()}))
+    os.replace(tmp, path)
 
 
 def set_rate_command(request_mid, tlm_mid, rate):

@@ -1,10 +1,13 @@
 """MESL APP SET_RATE: the SCH_LAB SET_RATE command window (Subsystems/cmdGui/ScheduleCommand.py,
-opened from the MESL APP command page), the MESL HK Rate telemetry page whose rate it changes (Subsystems/tlmGUI/ScheduleTelemetry.py), and
+opened from the MESL APP command page), the HK Rate telemetry page whose rate it changes (Subsystems/tlmGUI/ScheduleTelemetry.py), and
 lib_sdls/sch_lab.py behind both. Layouts from Heeseung1123/sch_lab 4345ca8 (README, sch_lab_app.c)
 and the CI_LAB / TO_LAB / MSN_APP HK structures."""
 
 import csv
+import os
 import pickle
+import runpy
+import tempfile
 import struct
 import sys
 import types
@@ -12,6 +15,7 @@ import unittest
 
 from test_file_relay import load
 from test_groundsystem import REPO
+from test_status_page import RealQtTest
 
 sys.path.insert(0, str(REPO / "lib_sdls"))
 import file_rx  # noqa: E402
@@ -69,6 +73,13 @@ class SetRateCommandTest(unittest.TestCase):
 
 class ScheduleCommandWindowTest(unittest.TestCase):
     def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.rates = os.path.join(tmp.name, "rates.json")
+        old = os.environ.get("GS_SCH_RATES")
+        os.environ["GS_SCH_RATES"] = self.rates
+        self.addCleanup(lambda: os.environ.__setitem__("GS_SCH_RATES", old) if old is not None
+                        else os.environ.pop("GS_SCH_RATES", None))
         self.mod = load(CMD_DIR / "ScheduleCommand.py")
         self.sent = []
         sender = types.SimpleNamespace(send=lambda p: self.sent.append(p), close=lambda: None)
@@ -110,6 +121,7 @@ class ScheduleCommandWindowTest(unittest.TestCase):
                                      sch_lab.set_rate_command(0x18D1, 0x08D0, 4)])
         self.assertEqual(page.spin_rate.value(), 4)
         self.assertIn("SET_RATE 0x18d1 -> every 4 s sent", page.lbl_status.text())
+        self.assertEqual(sch_lab.read_rates(self.rates), {0x18D1: 4})  # for the HK Rate page
 
     def test_other_entry_is_checked_before_sending(self):
         page = self.page
@@ -125,58 +137,65 @@ class ScheduleCommandWindowTest(unittest.TestCase):
         self.assertEqual(self.sent, [sch_lab.set_rate_command(0x1883, 0x0883, 4)])
 
 
-class ScheduleTelemetryPageTest(unittest.TestCase):
+class RatesFileTest(unittest.TestCase):
+    def test_record_and_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "rates.json")
+            self.assertEqual(sch_lab.read_rates(path), {})
+            sch_lab.record_rate(0x18D1, 2, path)
+            sch_lab.record_rate(0x1885, 0, path)
+            sch_lab.record_rate(0x18D1, 4, path)
+            self.assertEqual(sch_lab.read_rates(path), {0x18D1: 4, 0x1885: 0})
+
+    def test_every_app_listed_only_the_schedule_table_settable(self):
+        self.assertEqual([a.name for a in sch_lab.HK_APPS],
+                         ["ES", "EVS", "SB", "TBL", "TIME", "SAMPLE_APP", "CI_LAB", "TO_LAB", "SCH_LAB", "BLINKY",
+                          "DATA", "MESL APP"])
+        self.assertEqual([a.name for a in sch_lab.HK_APPS if a.settable], ["CI_LAB", "TO_LAB", "MESL APP"])
+        self.assertTrue(all(a.default_rate == 0 for a in sch_lab.HK_APPS if not a.settable))
+
+
+class ScheduleTelemetryPageTest(RealQtTest):
     def setUp(self):
-        self.mod = load(TLM_DIR / "ScheduleTelemetry.py")
-        self.now = [1000.0]
-        self.page = self.mod.ScheduleTelemetry(listen=False, clock=lambda: self.now[0])
+        mod = types.SimpleNamespace(**runpy.run_path(str(TLM_DIR / "ScheduleTelemetry.py"), run_name="hk_rate"))
+        self.mod = mod
+        self.rates = {}
+        self.page = mod.ScheduleTelemetry(listen=False, clock=lambda: 1000.0, rates=lambda: self.rates)
+        self.addCleanup(self.page.close)
 
-    def test_listed_with_the_mesl_pages(self):
+    def test_listed_as_hk_rate(self):
         names = [r[0] for r in rows(TLM_DIR / "telemetry-pages.txt")]
-        self.assertEqual(names[names.index("MESL HK Tlm") + 1], "MESL HK Rate")
-        (row,) = [r for r in rows(TLM_DIR / "telemetry-pages.txt") if r[0] == "MESL HK Rate"]
+        self.assertNotIn("MESL HK Rate", names)
+        (row,) = [r for r in rows(TLM_DIR / "telemetry-pages.txt") if r[0] == "HK Rate"]
         self.assertEqual(row[1:], ["ScheduleTelemetry.py", "0x8D0", "null"])
+        self.assertEqual(self.page.windowTitle().split(" [")[0], "HK Rate")
 
-    def test_interval_shows_the_rate(self):
-        page = self.page
-        msn = hk(0x08D0, bytes([3, 0, 0, 0]) + struct.pack("<fiii", 21.5, 50, -20, 1))
-        for t in (1000.0, 1004.0, 1005.0):  # every 4 s, then SET_RATE 1
-            self.now[0] = t
-            page.handle_packet(msn)
-        cells = page.cells[0x08D0]
-        self.assertEqual(cells["count"].text(), "3")
-        self.assertEqual(cells["interval"].text(), "1.0 s")
-        self.assertIn("Temp status NORMAL", cells["values"].text())
-        self.assertIn("Temperature 21.5 C", cells["values"].text())
+    def test_table(self):
+        tbl = self.page.table
+        self.assertEqual([tbl.horizontalHeaderItem(c).text() for c in range(tbl.columnCount())],
+                         ["APP", "HK MID", "Default Rate", "Set Rate", "Packets", "Last"])
+        cell = self.page.cell
+        self.assertEqual([cell("MESL APP", c) for c in range(6)], ["MESL APP", "0x08D0", "4 s", "4 s", "0", "-"])
+        self.assertEqual([cell("ES", c) for c in range(4)], ["ES", "0x0800", "0 (stopped)", "0 (stopped)"])
+        self.assertEqual(cell("DATA", 1), "none")
+        self.assertFalse(hasattr(self.page, "log"))  # no HK message box any more
 
-    def test_stopped_hk_is_marked(self):
+    def test_set_rate_and_packets(self):
         page = self.page
-        msn = hk(0x08D0, bytes([3, 0, 0, 0]) + struct.pack("<fiii", 21.5, 50, -20, 1))
-        for t in (1000.0, 1001.0):  # every 1 s, then SET_RATE 0
-            self.now[0] = t
-            page.handle_packet(msn)
-        self.now[0] = 1009.0  # CI_LAB HK 8 s later: MESL APP has been silent since
+        self.rates.update({0x18D1: 2, 0x1808: 5})  # ES: refused on board, stays 0
+        page.refresh_rates()
+        self.assertEqual((page.cell("MESL APP", 3), page.cell("ES", 3), page.cell("CI_LAB", 3)),
+                         ("2 s", "0 (stopped)", "8 s"))
+        for _ in range(3):
+            page.handle_packet(hk(0x08D0, bytes(24)))
         page.handle_packet(hk(0x0884, bytes(24)))
-        self.assertEqual(page.cells[0x08D0]["interval"].text(), "no HK for 8 s (was 1.0 s)")
-        self.now[0] = 1010.0  # it comes again
-        page.handle_packet(msn)
-        self.assertEqual(page.cells[0x08D0]["interval"].text(), "9.0 s")
+        self.assertIsNone(page.handle_packet(hk(0x08C2, bytes(24))))
+        self.assertEqual((page.cell("MESL APP", 4), page.cell("CI_LAB", 4), page.cell("TO_LAB", 4)), ("3", "1", "0"))
+        self.assertNotEqual(page.cell("MESL APP", 5), "-")
 
-    def test_recent_hk_newest_first_and_other_mids_ignored(self):
-        page = self.page
-        page.handle_packet(hk(0x0880, bytes([1, 0, 0, 0])))
-        page.handle_packet(hk(0x0884, bytes([0, 2, 0, 1]) + bytes(8) + struct.pack("<III", 9, 0, 0)))
-        page.handle_packet(hk(0x0800, bytes(40)))
-        lines = page.log.text().splitlines()
-        self.assertEqual(len(lines), 2)
-        self.assertIn("CI_LAB      0x0884  Commands 2", lines[0])
-        self.assertIn("TO_LAB      0x0880  Commands 1", lines[1])
-
-    def test_subscribes_to_the_three_hk_mids(self):
-        self.assertEqual([self.mod.topic(a.tlm_mid) for a in sch_lab.APPS],
-                         ["GroundSystem.Spacecraft1.TelemetryPackets.0x884",
-                          "GroundSystem.Spacecraft1.TelemetryPackets.0x880",
-                          "GroundSystem.Spacecraft1.TelemetryPackets.0x8d0"])
+    def test_subscribes_to_every_hk_mid(self):
+        self.assertEqual(sorted(self.page.by_mid), [0x0800, 0x0801, 0x0803, 0x0804, 0x0805, 0x0880, 0x0883, 0x0884,
+                                                    0x08B3, 0x08D0])
 
 
 if __name__ == "__main__":

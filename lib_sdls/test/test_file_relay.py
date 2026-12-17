@@ -522,15 +522,26 @@ class CommandWindowTest(WindowBase):
         self.assertIs(self.chooser.open("RELAY"), self.chooser.windows["RELAY"])  # one window per kind
         self.assertIsInstance(self.chooser.open("DOWNLINK"), self.mod.DownlinkWindow)
 
+    def test_only_start_buttons(self):
+        for mode in ("UPLINK", "DOWNLINK", "RELAY"):
+            page = self.window(mode)
+            self.assertEqual(page.btn_start.text(), "START")
+            for gone in ("btn_output_enable", "btn_data", "btn_end", "btn_status", "btn_cancel", "btn_add_dest",
+                         "btn_done", "btn_remove_dest", "btn_resend", "btn_refresh"):
+                self.assertNotIn(gone, vars(page), f"{mode}: {gone}")
+        source = CMD_PAGE.read_text()
+        for name in ("OUTPUT_ENABLE\")", "\"DATA\")", "\"END\")", "\"STATUS\")", "\"CANCEL\")", "\"ADD_DEST\")",
+                     "\"DONE\")", "\"REMOVE_DEST\")", "\"RESEND\")", "DL_START"):
+            self.assertNotIn(f"QPushButton({name}" if not name.startswith("DL") else name, source)
+
     def test_uplink_window(self):
         page = self.window("UPLINK")
-        self.assertEqual([b.text() for b in (page.btn_output_enable, page.btn_start, page.btn_data, page.btn_end,
-                                             page.btn_status, page.btn_cancel)],
-                         ["OUTPUT_ENABLE", "START", "DATA", "END", "STATUS", "CANCEL"])
+        page.edit_my_ip.setText("10.0.0.7")
         page.btn_start.click()
         self.assertIn("/cf/inbox/relay.bin uploaded and checked on board", page.lbl_status.text())
         self.assertEqual((page.bar.maximum(), page.bar.value()), (5000, 5000))
         self.assertEqual(page.btn_start.text(), "START")
+        self.assertEqual(self.sat.packets[0], file_relay.output_enable_command("10.0.0.7"))  # TM here first
         self.assertEqual(self.sat.sent(0x18C3), [])
         self.assertEqual(self.sat.sent(0x18C2)[0], file_relay.upload_start_command("relay.bin", 5000,
                                                                                    zlib.crc32(self.content)))
@@ -538,25 +549,14 @@ class CommandWindowTest(WindowBase):
     def test_relay_window(self):
         page = self.window("RELAY")
         page.spin_tag.setValue(3)
-        page.edit_my_ip.setText("10.0.0.7")
-        page.btn_output_enable.click()
         page.btn_start.click()
         self.assertIn("/cf/relay/relay.bin uploaded and checked on board", page.lbl_status.text())
-        self.assertEqual(self.sat.packets[0], file_relay.output_enable_command("10.0.0.7"))
         self.assertEqual(self.sat.packets[1], file_relay.relay_start_command("relay.bin", 5000,
                                                                              zlib.crc32(self.content), 3))
         self.assertEqual(page.bar.value(), 5000)
         source = CMD_PAGE.read_text()
         self.assertIn('rows.append(("DestTag", self.spin_tag))', source)  # RELAY only
         self.assertIn('rows.append(("Progress", self.bar))', source)
-
-    def test_buttons_by_hand(self):
-        page = self.window("RELAY")
-        for button in (page.btn_data, page.btn_end, page.btn_status, page.btn_cancel):
-            button.click()
-        cmds = [p[6] for p in self.sat.sent(0x18C3)]
-        self.assertEqual(cmds, [2] * 6 + [3, 4, 5])
-        self.assertIn("CANCEL sent", page.lbl_status.text())
 
     def test_bad_file_name_is_refused_before_sending(self):
         page = self.window("UPLINK")
@@ -566,33 +566,6 @@ class CommandWindowTest(WindowBase):
         page.btn_start.click()
         self.assertEqual(self.sat.packets, [])
         self.assertIn("must be 1 to 14 bytes", page.lbl_status.text())
-
-    def test_downlink_window(self):
-        page = self.window("DOWNLINK")
-        self.assertEqual([b.text() for b in (page.btn_start, page.btn_add_dest, page.btn_done, page.btn_remove_dest,
-                                             page.btn_resend)], ["START", "ADD_DEST", "DONE", "REMOVE_DEST", "RESEND"])
-        self.assertNotIn("DL_START", CMD_PAGE.read_text())
-        file_relay.write_state({"time": 0, "transmit": None, "receive": {
-            "name": "relay.bin", "size": 5000, "received": 3000, "missing": [[1000, 500], [4000, 1000]],
-            "end_crc": None, "file_crc": None, "state": "RECEIVING", "verified": False, "path": None,
-            "dest_tag": 2, "started": 1.0}})
-        page.edit_my_ip.setText("10.0.0.8")
-        page.spin_tm_port.setValue(1245)
-        page.btn_add_dest.click()
-        page.btn_resend.click()
-        page.btn_done.click()  # no CRC yet: refused
-        self.assertIn("DONE needs the CRC-32", page.lbl_status.text())
-        file_relay.write_state({"time": 1, "transmit": None, "receive": {
-            "name": "relay.bin", "size": 5000, "received": 5000, "missing": [], "end_crc": 0x1234,
-            "file_crc": 0x1234, "state": "COMPLETE", "verified": True, "path": "/x", "dest_tag": 2,
-            "started": 1.0}})
-        page.btn_done.click()
-        page.btn_remove_dest.click()
-        self.assertEqual(self.sat.packets, [file_rx.add_dest_command("10.0.0.8", 1245),
-                                            file_rx.resend_command(1000, 500), file_rx.resend_command(4000, 1000),
-                                            file_rx.done_command(0x1234),
-                                            file_rx.remove_dest_command("10.0.0.8", 1245)])
-        self.assertEqual(page.edit_crc.text(), "00001234")
 
     def test_downlink_start_follows_the_file_to_done(self):
         import time as _time
@@ -605,6 +578,7 @@ class CommandWindowTest(WindowBase):
         page.btn_start.click()
         self.assertEqual(self.sat.packets, [file_rx.start_command("/cf/msn_param.txt"), file_rx.done_command(0x55)])
         self.assertIn("DONE sent", page.lbl_status.text())
+        self.assertEqual((page.lbl_missing.text(), page.lbl_crc.text()), ("Missing: none", "CRC-32: 00000055"))
         page.edit_dl_file.setText("msn_param.txt")  # not a full path: refused before sending
         page.btn_start.click()
         self.assertIn("full path", page.lbl_status.text())
@@ -707,18 +681,18 @@ class TelemetryWindowTest(WindowBase):
 
 
 class TogetherTest(WindowBase):
-    """Both windows on one machine: the receive side's state drives DONE."""
+    """Both windows on one machine: the telemetry window's state shows in DOWNLINK."""
 
-    def test_received_file_then_done(self):
+    def test_received_file_shows_in_downlink(self):
         tlm = load(TLM_PAGE).FileRelayTelemetry((), out_dir=self.tmp / "in", dest_tag=2)
         self.addCleanup(tlm.receiver.close)
         content = random.Random(9).randbytes(7000)
         for packet in file_segments("both.bin", content):
             tlm.handle_packet(packet)
-        sat = FakeSat()
-        cmd = load(CMD_PAGE).FileRelayCommand("127.0.0.1", 1234, sender_factory=lambda: sat, listen=False)
-        cmd.open("DOWNLINK").btn_done.click()
-        self.assertEqual(sat.packets, [file_rx.done_command(zlib.crc32(content))])
+        cmd = load(CMD_PAGE).FileRelayCommand("127.0.0.1", 1234, sender_factory=FakeSat, listen=False)
+        page = cmd.open("DOWNLINK")
+        self.assertEqual(page.lbl_received.text(), "Received: both.bin 7000/7000 B, COMPLETE")
+        self.assertEqual(page.lbl_crc.text(), f"CRC-32: {zlib.crc32(content):08x}")
         sdlp_link.reset_tm_streams()
 
 

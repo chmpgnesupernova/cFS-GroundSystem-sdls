@@ -9,6 +9,7 @@ import os
 import runpy
 import struct
 import sys
+import tempfile
 import types
 import unittest
 
@@ -58,7 +59,7 @@ class AppStatusTest(unittest.TestCase):
         self.assertEqual([app_status.display_name(n) for n in ("MSN_APP", "FILE_DL", "CFE_SB", "TO_LAB_APP")],
                          ["MESL_APP", "DATA", "SB", "TO_LAB_APP"])
         self.assertIn("MSN_APP", app_status.APPS)  # the name the satellite puts in the packet
-        self.assertFalse({"SAMPLE_APP", "BLINKY_APP"} & set(app_status.APPS))
+        self.assertTrue({"SAMPLE_APP", "BLINKY_APP"} <= set(app_status.APPS))  # all of the startup script
 
 
 class StatusListedTest(unittest.TestCase):
@@ -66,7 +67,7 @@ class StatusListedTest(unittest.TestCase):
         pages = rows(TLM_DIR / "telemetry-pages.txt")
         names = [r[0] for r in pages]
         self.assertEqual(names[names.index("DATA") + 1:names.index("STATUS") + 1],
-                         ["MESL HK Tlm", "MESL HK Rate", "MESL TEMP Tlm", "MESL DIAG Tlm", "STATUS"])
+                         ["MESL HK Tlm", "HK Rate", "MESL TEMP Tlm", "MESL DIAG Tlm", "STATUS"])
         (row,) = [r for r in pages if r[0] == "STATUS"]
         self.assertEqual(row[1:], ["StatusTelemetry.py", "0x8D3", "null"])
         self.assertFalse([n for n in names if "MSN" in n or n == "File"])
@@ -94,11 +95,14 @@ class StatusWindowTest(RealQtTest):
 
     def test_table_like_the_telemetry_system(self):
         tbl = self.page.tbl_tlm_sys
-        self.assertEqual([tbl.horizontalHeaderItem(c).text() for c in range(3)], ["App", "Running", "Packet Count"])
-        self.assertEqual(self.column(0), ["ES", "EVS", "SB", "TBL", "TIME", "CI_LAB_APP", "TO_LAB_APP",
-                                          "SCH_LAB_APP", "MESL_APP", "DATA"])
-        self.assertEqual(set(self.column(1)), {"-"})
-        self.assertEqual(tbl.cellWidget(0, 3).text(), "Display Page")
+        self.assertEqual([tbl.horizontalHeaderItem(c).text() for c in range(4)],
+                         ["App", "Running", "Startup", "Packet Count"])
+        self.assertEqual(self.column(0), ["ES", "EVS", "SB", "TBL", "TIME", "SAMPLE_APP", "CI_LAB_APP", "TO_LAB_APP",
+                                          "SCH_LAB_APP", "BLINKY_APP", "DATA", "MESL_APP"])
+        # cFE core: running, not in the startup script; the others unknown until their APP_STATUS
+        self.assertEqual(self.column(1), ["YES"] * 5 + ["-"] * 7)
+        self.assertEqual(self.column(2), ["cFE core"] * 5 + ["-"] * 7)
+        self.assertEqual(tbl.cellWidget(0, 4).text(), "Display Page")
         self.assertEqual(self.page.windowTitle().split(" [")[0], "STATUS")
 
     def test_running_and_count_per_app_name(self):
@@ -106,11 +110,13 @@ class StatusWindowTest(RealQtTest):
         for name in ("MSN_APP", "MSN_APP", "CFE_ES"):
             page.handle_packet(status_packet(name))
         page.handle_packet(status_packet("FILE_DL", running=0, startup=2))
-        self.assertEqual((page.cell("MSN_APP", 1), page.cell("MSN_APP", 2)), ("YES", "2"))
-        self.assertEqual((page.cell("CFE_ES", 1), page.cell("CFE_ES", 2)), ("YES", "1"))
-        self.assertEqual((page.cell("FILE_DL", 1), page.cell("FILE_DL", 2)), ("NO", "1"))
-        self.assertEqual((page.cell("CI_LAB_APP", 1), page.cell("CI_LAB_APP", 2)), ("-", "0"))
-        self.assertEqual(page.packet_count.value(), 4)
+        self.assertEqual([page.cell("MSN_APP", c) for c in (1, 2, 3)], ["YES", "ENABLED", "2"])
+        self.assertEqual([page.cell("CFE_ES", c) for c in (1, 2, 3)], ["YES", "cFE core", "1"])
+        self.assertEqual([page.cell("FILE_DL", c) for c in (1, 2, 3)], ["NO", "DISABLED", "1"])
+        self.assertEqual([page.cell("CI_LAB_APP", c) for c in (1, 2, 3)], ["-", "-", "0"])
+        page.handle_packet(status_packet("MSN_APP", startup=2))  # SET_STARTUP disable, asked again
+        self.assertEqual(page.cell("MSN_APP", 2), "DISABLED")
+        self.assertEqual(page.packet_count.value(), 5)
         self.assertIsNone(page.handle_packet(b"\x08\xd0" + bytes(60)))  # not APP_STATUS
 
     def test_unknown_app_gets_its_own_row(self):
@@ -121,7 +127,7 @@ class StatusWindowTest(RealQtTest):
     def test_app_page_like_a_generic_telemetry_page(self):
         page = self.page
         page.handle_packet(status_packet("MSN_APP", priority=95, executions=21, seq=3))
-        page.tbl_tlm_sys.cellWidget(page.rows.index("MSN_APP"), 3).click()
+        page.tbl_tlm_sys.cellWidget(page.rows.index("MSN_APP"), 4).click()
         detail = page.details["MSN_APP"]
         self.assertTrue(detail.isVisible())
         tbl = detail.tbl_telemetry
@@ -138,13 +144,27 @@ class StatusWindowTest(RealQtTest):
         self.assertEqual(len(page.details), 1)
 
     def test_app_page_before_any_packet(self):
-        detail = self.page.open_detail("CFE_EVS")
+        detail = self.page.open_detail("CFE_EVS")  # core: running normally without asking
         self.assertEqual(detail.sub_system_line_edit.text(), "EVS")
-        self.assertEqual((detail.value("Running"), detail.value("Packets Received")), ("-", "0"))
+        self.assertEqual((detail.value("Running"), detail.value("Startup"), detail.value("Packets Received")),
+                         ("YES", "cFE core", "0"))
+        self.assertIn("running normally", detail.value("State"))
+        self.page.handle_packet(status_packet("CFE_EVS", startup=0, executions=7))  # asked with CFE_EVS
+        self.assertEqual((detail.value("Packets Received"), detail.value("Execution Counter")), ("1", "7"))
+        self.assertIn("running normally", detail.value("State"))
+        other = self.page.open_detail("SCH_LAB_APP")
+        self.assertEqual(other.value("Running"), "-")
+        self.assertIn("no APP_STATUS yet", other.value("State"))
 
 
 class SetRateButtonTest(RealQtTest):
     def test_set_rate_button_sends_the_rate_typed(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        old = os.environ.get("GS_SCH_RATES")
+        os.environ["GS_SCH_RATES"] = os.path.join(tmp.name, "rates.json")
+        self.addCleanup(lambda: os.environ.__setitem__("GS_SCH_RATES", old) if old is not None
+                        else os.environ.pop("GS_SCH_RATES", None))
         mod = types.SimpleNamespace(**runpy.run_path(str(CMD_DIR / "ScheduleCommand.py"), run_name="sch_page"))
         sent = []
         page = mod.ScheduleCommand("127.0.0.1", 1234, sender=types.SimpleNamespace(send=sent.append,

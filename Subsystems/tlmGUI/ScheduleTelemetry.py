@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
-"""MESL HK Rate: the HK of every app SCH_LAB schedules, and how often it arrives.
+"""HK Rate: every app's HK and the rate SCH_LAB asks for it, in one table.
 
-SCH_LAB sends no telemetry of its own; a SET_RATE (MESL APP command page, SET_RATE) shows here as
-the app's HK coming at the new rate, or no longer coming after rate 0.
+    APP            ES, EVS, SB, TBL, TIME, SAMPLE_APP, CI_LAB, TO_LAB, SCH_LAB, BLINKY, DATA, MESL APP
+                   (lib_sdls/sch_lab.HK_APPS)
+    HK MID         the app's HK telemetry MID ("none": the app has no HK)
+    Default Rate   seconds between HK requests in SCH_LAB's schedule table (sch_lab_table.c)
+    Set Rate       the rate last sent with SET_RATE from this ground station (MESL APP command
+                   page, SET_RATE), else the default; 0 = stopped
+    Packets        HK packets since the window opened
+    Last           ground time of the last one
 
-    App          CI_LAB 0x0884, TO_LAB 0x0880, MESL APP 0x08D0 (lib_sdls/sch_lab.APPS)
-    Packets      HK packets since the window opened
-    Last         ground time of the last one
-    Interval     seconds between the last two (about the rate set with SET_RATE); "no HK for N s"
-                 once it is overdue (checked whenever any scheduled HK arrives, e.g. after rate 0)
-    Values       the HK fields
-    Recent HK    the latest packets, newest first
+Only CI_LAB, TO_LAB and MESL APP are in SCH_LAB's schedule table, so only their rate can be
+changed. The other apps' entries are commented out on board (SCH_LAB never asks for their HK and
+refuses SET_RATE for them), or the app has no HK: their rates show as 0.
 
-Opened from the Telemetry System main page ("MESL HK Rate").
+Opened from the Telemetry System main page ("HK Rate").
 """
 
 import argparse
@@ -21,15 +23,17 @@ import time
 from pathlib import Path
 
 import zmq
-from PyQt5.QtCore import QThread, pyqtSignal
-from PyQt5.QtWidgets import (QApplication, QDialog, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QPlainTextEdit,
-                             QPushButton, QVBoxLayout)
+from PyQt5.QtCore import QThread, QTimer, pyqtSignal
+from PyQt5.QtWidgets import (QApplication, QDialog, QHBoxLayout, QHeaderView, QLabel, QPushButton, QTableWidget,
+                             QTableWidgetItem, QVBoxLayout)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib_sdls"))
+import file_rx  # noqa: E402
 import gs_instance  # noqa: E402
 import sch_lab  # noqa: E402
 
-RECENT = 50
+COLUMNS = ("APP", "HK MID", "Default Rate", "Set Rate", "Packets", "Last")
+COL_APP, COL_MID, COL_DEFAULT, COL_SET, COL_PACKETS, COL_LAST = range(len(COLUMNS))
 
 
 def topic(mid):
@@ -37,8 +41,8 @@ def topic(mid):
     return f"GroundSystem.Spacecraft1.TelemetryPackets.{hex(mid)}"
 
 
-def format_values(values):
-    return ", ".join(f"{k} {v}" for k, v in values.items())
+def rate_text(rate):
+    return "0 (stopped)" if rate == 0 else f"{rate} s"
 
 
 class HkReceiver(QThread):
@@ -62,38 +66,34 @@ class HkReceiver(QThread):
 
 class ScheduleTelemetry(QDialog):
 
-    def __init__(self, listen=True, clock=time.time, parent=None):
+    def __init__(self, listen=True, clock=time.time, rates=sch_lab.read_rates, parent=None):
         super().__init__(parent)
-        self.clock = clock
-        self.count = {a.tlm_mid: 0 for a in sch_lab.APPS}
-        self.last = {a.tlm_mid: None for a in sch_lab.APPS}
-        self.interval = {a.tlm_mid: None for a in sch_lab.APPS}
-        self.recent = []
-        self.setWindowTitle(gs_instance.title("MESL HK Rate"))
-        self.resize(820, 420)
+        self.clock, self.read_rates = clock, rates
+        self.apps = list(sch_lab.HK_APPS)
+        self.by_mid = {a.tlm_mid: a for a in self.apps if a.tlm_mid is not None}
+        self.count = {a.name: 0 for a in self.apps}
+        self.setWindowTitle(gs_instance.title("HK Rate"))
+        self.resize(680, 560)
 
-        grid = QGridLayout()
-        for col, head in enumerate(("App", "HK MID", "Default", "Packets", "Last", "Interval", "Values")):
-            grid.addWidget(QLabel(f"<b>{head}</b>"), 0, col)
-        self.cells = {}
-        for row, app in enumerate(sch_lab.APPS, start=1):
-            cells = {name: QLabel("-") for name in ("count", "last", "interval", "values")}
-            cells["count"].setText("0")
-            cells["values"].setWordWrap(True)
-            for col, widget in enumerate((QLabel(app.name), QLabel(f"0x{app.tlm_mid:04X}"),
-                                          QLabel(f"{app.default_rate} s"), cells["count"], cells["last"],
-                                          cells["interval"], cells["values"])):
-                grid.addWidget(widget, row, col)
-            self.cells[app.tlm_mid] = cells
-        table_box = QGroupBox("HK of the scheduled apps (SCH_LAB SET_RATE changes how often it comes)")
-        table_box.setLayout(grid)
+        self.table = QTableWidget(len(self.apps), len(COLUMNS))
+        self.table.setHorizontalHeaderLabels(COLUMNS)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        for row, app in enumerate(self.apps):
+            texts = (app.name, "none" if app.tlm_mid is None else f"0x{app.tlm_mid:04X}",
+                     rate_text(app.default_rate), "", "0", "-")
+            for col, text in enumerate(texts):
+                item = QTableWidgetItem(text)
+                if not app.settable:
+                    item.setToolTip("Not in SCH_LAB's schedule table: its HK is not asked for and SET_RATE "
+                                    "is refused" if app.tlm_mid is not None else "This app has no HK")
+                self.table.setItem(row, col, item)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setStretchLastSection(True)
 
-        self.log = QPlainTextEdit()
-        self.log.setReadOnly(True)
-        log_box = QGroupBox(f"Recent HK (last {RECENT}, newest first)")
-        log_layout = QVBoxLayout(log_box)
-        log_layout.addWidget(self.log)
-
+        note = QLabel("Only CI_LAB, TO_LAB and MESL APP are in SCH_LAB's schedule table; the other rates are 0 "
+                      "(not asked for on board). Set Rate: last SET_RATE from this station.")
+        note.setWordWrap(True)
         self.btn_close = QPushButton("Close")
         self.btn_close.setAutoDefault(False)
         self.btn_close.clicked.connect(self.close)
@@ -102,44 +102,42 @@ class ScheduleTelemetry(QDialog):
         bottom.addWidget(self.btn_close)
 
         layout = QVBoxLayout(self)
-        layout.addWidget(table_box)
-        layout.addWidget(log_box, 1)
+        layout.addWidget(self.table, 1)
+        layout.addWidget(note)
         layout.addLayout(bottom)
+        self.refresh_rates()
 
+        self.timer = QTimer(self)  # Set Rate follows the SET_RATE window
+        self.timer.timeout.connect(self.refresh_rates)
+        self.timer.start(1000)
         self.thread = None
         if listen:
-            self.thread = HkReceiver(list(self.count))
+            self.thread = HkReceiver(list(self.by_mid))
             self.thread.packet.connect(self.handle_packet)
             self.thread.start()
 
-    def handle_packet(self, packet):
-        app, values = sch_lab.decode_hk(packet)
-        if app is None:
-            return
-        mid, now = app.tlm_mid, self.clock()
-        if self.last[mid] is not None:
-            self.interval[mid] = now - self.last[mid]
-        self.last[mid] = now
-        self.count[mid] += 1
-        stamp = time.strftime("%H:%M:%S", time.localtime(now))
-        cells = self.cells[mid]
-        cells["count"].setText(str(self.count[mid]))
-        cells["last"].setText(stamp)
-        cells["interval"].setText("-" if self.interval[mid] is None else f"{self.interval[mid]:.1f} s")
-        cells["values"].setText(format_values(values))
-        self._mark_silent(now)
-        self.recent.insert(0, f"{stamp}  {app.name:<11} 0x{mid:04X}  {format_values(values)}")
-        del self.recent[RECENT:]
-        self.log.setPlainText("\n".join(self.recent))
+    def cell(self, name, col):
+        row = [a.name for a in self.apps].index(name)
+        return self.table.item(row, col).text()
 
-    def _mark_silent(self, now):
-        """An app whose HK is more than twice its last interval late (rate 0, app stopped)."""
-        for mid, last in self.last.items():
-            gap = self.interval[mid]
-            if last is not None and gap and now - last > 2 * max(gap, 1.0):
-                self.cells[mid]["interval"].setText(f"no HK for {now - last:.0f} s (was {gap:.1f} s)")
+    def refresh_rates(self):
+        rates = self.read_rates()
+        for row, app in enumerate(self.apps):
+            rate = rates.get(app.request_mid, app.default_rate) if app.settable else 0
+            self.table.item(row, COL_SET).setText(rate_text(rate))
+
+    def handle_packet(self, packet):
+        app = self.by_mid.get(file_rx.packet_mid(packet))
+        if app is None:
+            return None
+        row = self.apps.index(app)
+        self.count[app.name] += 1
+        self.table.item(row, COL_PACKETS).setText(str(self.count[app.name]))
+        self.table.item(row, COL_LAST).setText(time.strftime("%H:%M:%S", time.localtime(self.clock())))
+        return app
 
     def closeEvent(self, event):  # noqa: N802 - Qt name
+        self.timer.stop()
         if self.thread is not None:
             self.thread.runs = False
             self.thread.wait(2000)
@@ -147,7 +145,7 @@ class ScheduleTelemetry(QDialog):
 
 
 def parse_args(argv=None):
-    parser = argparse.ArgumentParser(description="MESL HK Rate")
+    parser = argparse.ArgumentParser(description="HK Rate")
     args, _ = parser.parse_known_args(argv)  # the Telemetry System passes --title, --appid, --sub, ...
     return args
 

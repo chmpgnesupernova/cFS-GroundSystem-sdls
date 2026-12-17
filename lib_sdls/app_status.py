@@ -23,9 +23,13 @@ APP_STATUS_TLM_MID = 0x08D3
 PACKET_SIZE = 56
 
 # cFS apps the STATUS window lists from the start, by cFE name (the name GET_APP_STATUS takes
-# and the packet carries): the cFE core services, then the apps of the startup script.
-APPS = ("CFE_ES", "CFE_EVS", "CFE_SB", "CFE_TBL", "CFE_TIME",
-        "CI_LAB_APP", "TO_LAB_APP", "SCH_LAB_APP", "MSN_APP", "FILE_DL")
+# and the packet carries). The cFE core services are not in the startup script: they always run,
+# and nothing on the ground changes them.
+CORE_APPS = ("CFE_ES", "CFE_EVS", "CFE_SB", "CFE_TBL", "CFE_TIME")
+# The apps of the startup script (bbb_defs/cpu1_cfe_es_startup.scr; SAMPLE_LIB is a library)
+STARTUP_APPS = ("SAMPLE_APP", "CI_LAB_APP", "TO_LAB_APP", "SCH_LAB_APP", "BLINKY_APP", "FILE_DL", "MSN_APP")
+APPS = CORE_APPS + STARTUP_APPS
+CORE_STARTUP = "cFE core"  # Startup shown for a core service (the packet says NOT IN SCRIPT)
 # What the ground shows instead (display only)
 DISPLAY_NAMES = {"CFE_ES": "ES", "CFE_EVS": "EVS", "CFE_SB": "SB", "CFE_TBL": "TBL", "CFE_TIME": "TIME",
                  "MSN_APP": "MESL_APP", "FILE_DL": "DATA"}
@@ -37,6 +41,10 @@ FIELDS = ("Running", "Startup", "Priority", "StackSize", "ExecutionCounter", "Ch
 
 def display_name(app_name):
     return DISPLAY_NAMES.get(app_name, app_name)
+
+
+def is_core(app_name):
+    return app_name in CORE_APPS
 
 
 def _enum(names, value):

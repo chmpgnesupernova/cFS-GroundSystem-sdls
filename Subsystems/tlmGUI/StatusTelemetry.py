@@ -3,8 +3,13 @@
 
 The window looks like the Telemetry System main page (UiTelemetrysystemdialog):
 
-    App            ES, EVS, SB, TBL, TIME, CI_LAB_APP, TO_LAB_APP, SCH_LAB_APP, MESL_APP, DATA
-    Running        YES / NO from the latest APP_STATUS of the app, "-" before the first one
+    App            ES, EVS, SB, TBL, TIME (cFE core), then the apps of the startup script:
+                   SAMPLE_APP, CI_LAB_APP, TO_LAB_APP, SCH_LAB_APP, BLINKY_APP, DATA, MESL_APP
+    Running        YES / NO from the latest APP_STATUS of the app, "-" before the first one;
+                   always YES for the cFE core services (they are not in the startup script and
+                   the ground does not touch them)
+    Startup        ENABLED / DISABLED / NOT IN SCRIPT from the latest APP_STATUS (follows
+                   SET_STARTUP), "cFE core" for the core services
     Packet Count   APP_STATUS packets received for the app since the window opened
     Display Page   the app's page (also a click on the row)
 
@@ -35,10 +40,12 @@ from UiTelemetrysystemdialog import UiTelemetrysystemdialog  # noqa: E402
 import app_status  # noqa: E402
 import gs_instance  # noqa: E402
 
-COL_APP, COL_RUNNING, COL_COUNT, COL_PAGE = range(4)
+COL_APP, COL_RUNNING, COL_STARTUP, COL_COUNT, COL_PAGE = range(5)
+CORE_NOTE = "running normally (cFE core service: always runs, not in the startup script)"
 
 # Telemetry Point Label -> value of the latest APP_STATUS (as msn-app-status-tlm.txt names them)
 POINTS = (
+    ("State", None),
     ("App Name", lambda s: s["AppName"]),
     ("Running", lambda s: s["Running"]),
     ("Startup", lambda s: s["Startup"]),
@@ -96,17 +103,30 @@ class StatusDetail(QDialog, UiGenerictelemetrydialog):
         row = [p[0] for p in POINTS].index(label)
         return self.tbl_telemetry.item(row, 1).text()
 
+    def values(self):
+        """Telemetry Point Label -> text. A core service shows as running normally even before
+        (or without) an APP_STATUS of its own."""
+        latest = self.log.latest(self.app_name)
+        core = app_status.is_core(self.app_name)
+        out = {label: (str(get(latest)) if latest is not None and get is not None else "-")
+               for label, get in POINTS}
+        out["Packets Received"] = str(self.log.count(self.app_name))
+        if core:
+            out["App Name"] = self.app_name
+            out["Running"] = "YES"
+            out["Startup"] = app_status.CORE_STARTUP
+            out["State"] = CORE_NOTE
+        elif latest is None:
+            out["State"] = "no APP_STATUS yet (MESL APP GET_APP_STATUS " + self.app_name + ")"
+        else:
+            out["State"] = "running" if latest["Running"] == "YES" else "not running"
+        return out
+
     def refresh(self):
         latest = self.log.latest(self.app_name)
-        count = self.log.count(self.app_name)
-        for row, (label, get) in enumerate(POINTS):
-            if get is None:
-                text = str(count)
-            elif latest is None:
-                text = "-"
-            else:
-                text = str(get(latest))
-            self.tbl_telemetry.item(row, 1).setText(text)
+        values = self.values()
+        for row, (label, _) in enumerate(POINTS):
+            self.tbl_telemetry.item(row, 1).setText(values[label])
         if latest is not None:
             self.sequence_count.setValue(latest["seq"])
 
@@ -120,13 +140,15 @@ class StatusTelemetry(QDialog, UiTelemetrysystemdialog):
         self.details = {}
         self.rows = []  # cFE name of each table row
         self.setWindowTitle(gs_instance.title("STATUS"))
-        self.resize(500, 520)
+        self.resize(640, 600)
         self.label.setText("cFS App Status (APP_STATUS 0x08D3)")
         self.label_6.setText("STATUS Packets Received")
         self.label_2.setText("Apps (GET_APP_STATUS: Command System, MESL APP)")
         tbl = self.tbl_tlm_sys
-        for col, text in ((COL_APP, "App"), (COL_RUNNING, "Running"), (COL_COUNT, "Packet Count")):
-            tbl.horizontalHeaderItem(col).setText(text)
+        tbl.setColumnCount(5)
+        for col, text in ((COL_APP, "App"), (COL_RUNNING, "Running"), (COL_STARTUP, "Startup"),
+                          (COL_COUNT, "Packet Count"), (COL_PAGE, " ")):
+            tbl.setHorizontalHeaderItem(col, QTableWidgetItem(text))
         for name in app_status.APPS:
             self._add_row(name)
         tbl.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
@@ -143,7 +165,9 @@ class StatusTelemetry(QDialog, UiTelemetrysystemdialog):
         tbl = self.tbl_tlm_sys
         row = tbl.rowCount()
         tbl.insertRow(row)
-        for col, text in ((COL_APP, app_status.display_name(name)), (COL_RUNNING, "-"), (COL_COUNT, "0")):
+        core = app_status.is_core(name)
+        for col, text in ((COL_APP, app_status.display_name(name)), (COL_RUNNING, "YES" if core else "-"),
+                          (COL_STARTUP, app_status.CORE_STARTUP if core else "-"), (COL_COUNT, "0")):
             item = QTableWidgetItem(text)
             item.setToolTip(f"cFE name {name}")
             tbl.setItem(row, col, item)
@@ -164,7 +188,9 @@ class StatusTelemetry(QDialog, UiTelemetrysystemdialog):
         if name not in self.rows:
             self._add_row(name)
         row = self.rows.index(name)
-        self.tbl_tlm_sys.item(row, COL_RUNNING).setText(status["Running"])
+        core = app_status.is_core(name)
+        self.tbl_tlm_sys.item(row, COL_RUNNING).setText("YES" if core else status["Running"])
+        self.tbl_tlm_sys.item(row, COL_STARTUP).setText(app_status.CORE_STARTUP if core else status["Startup"])
         self.tbl_tlm_sys.item(row, COL_COUNT).setText(str(self.log.count(name)))
         self.packet_count.setValue(self.log.total())
         if name in self.details:

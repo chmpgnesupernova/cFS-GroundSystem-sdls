@@ -1,26 +1,22 @@
 #!/usr/bin/env python3
-"""DATA commands: a chooser, then one window for UPLINK, DOWNLINK or RELAY.
+"""DATA commands: a chooser, then one window for UPLINK, DOWNLINK or RELAY, each with START only.
 
     UPLINK    send a ground file to /cf/inbox (FILE_DL upload engine, 0x18C2, status 0x08C1)
-              My IP, File, Progress
-              OUTPUT_ENABLE  START  DATA  END  STATUS  CANCEL
+              My IP, File, Progress, START
     DOWNLINK  get a file on board (FILE_DL, 0x18C0, segments 0x08C0)
-              My IP, TM port, CRC-32 [Refresh], Received, Filename [START]
-              ADD_DEST  DONE  REMOVE_DEST  RESEND
+              Filename, START; Received, Missing, CRC-32
     RELAY     send a ground file to /cf/relay; the satellite sends it on to DestTag
               (relay engine, 0x18C3, status 0x08C2)
-              My IP, File, DestTag, Progress
-              OUTPUT_ENABLE  START  DATA  END  STATUS  CANCEL
+              My IP, File, DestTag, Progress, START
 
 START runs the whole transfer by itself:
-    UPLINK / RELAY  START, every DATA chunk, END, then DATA for what the status lists missing
-                    and END again, until the status shows COMPLETE (file_relay.AutoUpload;
-                    the status comes from RoutingService over zmq). START (shown as STOP)
-                    while it runs stops it and CANCELs the transfer on board.
+    UPLINK / RELAY  OUTPUT_ENABLE (TM to My IP), START, every DATA chunk, END, then DATA for
+                    what the status lists missing and END again, until the status shows
+                    COMPLETE (file_relay.AutoUpload; the status comes from RoutingService over
+                    zmq). START (shown as STOP) while it runs stops it and CANCELs on board.
     DOWNLINK        START, then follows the file in the DATA telemetry window: RESEND for the
                     missing ranges when it goes quiet, DONE with the CRC when it is complete
                     (file_relay.AutoDownlink, through the state file that window writes).
-The other buttons still send their one command, for stepping through by hand.
 
 Opened from the Command System main page (the "DATA" row). Every command goes through the
 same SDLP path as the other pages (sdlp_link.encapsulate_tc -> UDP --host:--port).
@@ -30,7 +26,6 @@ same SDLP path as the other pages (sdlp_link.encapsulate_tc -> UDP --host:--port
 
 import argparse
 import sys
-import time
 from pathlib import Path
 
 from PyQt5.QtCore import QThread, pyqtSignal
@@ -42,8 +37,6 @@ import file_relay  # noqa: E402
 import gs_instance  # noqa: E402
 import file_rx  # noqa: E402
 
-DEFAULT_TM_PORT = gs_instance.tm_port()  # this instance's RoutingService listens here
-MAX_RESENDS = file_rx.FILE_DL_MAX_RESENDS
 MODES = ("UPLINK", "DOWNLINK", "RELAY")
 
 
@@ -90,23 +83,6 @@ class JobWorker(QThread):
         self.finished_job.emit(ok, message)
 
 
-class ChunkSender(QThread):
-    """DATA by hand: sends the chunks off the GUI thread (one per 20 ms)."""
-
-    progress = pyqtSignal(int, int)
-    done = pyqtSignal(int, str)
-
-    def __init__(self, sender, upload, offsets, mid):
-        super().__init__()
-        self.sender, self.upload, self.offsets, self.mid = sender, upload, offsets, mid
-        self.stop = False
-
-    def run(self):
-        sent, error = file_relay.send_chunks(self.sender.send, self.upload, self.offsets, time.sleep,
-                                             self.progress.emit, lambda: self.stop, self.mid)
-        self.done.emit(sent, error or "")
-
-
 class _DataWindow(QDialog):
     """What the three windows share: target, sender, status line, Close."""
 
@@ -117,8 +93,6 @@ class _DataWindow(QDialog):
         self.worker = None
         self.closed = False  # closed windows are made anew (their socket is closed)
         self.setWindowTitle(gs_instance.title(f"DATA {title}"))
-        self.edit_my_ip = QLineEdit("127.0.0.1")
-        self.edit_my_ip.setToolTip("This station's IP as the satellite sees it")
         self.lbl_status = QLabel("")
         self.lbl_status.setWordWrap(True)
         self.btn_close = QPushButton("Close")
@@ -136,9 +110,6 @@ class _DataWindow(QDialog):
         layout.addLayout(bottom)
         for button in self.findChildren(QPushButton):  # Enter in a field must not press a button
             button.setAutoDefault(False)
-
-    def _my_ip(self):
-        return self.edit_my_ip.text().strip()
 
     def _status(self, text, ok=True):
         print(text)
@@ -173,10 +144,12 @@ class UplinkWindow(_DataWindow):
         super().__init__(engine.name, host, port, sender, parent)
         self.engine = engine
         self.upload = None
-        self.chunks = None
         self.box = status_box or file_relay.StatusBox()
-        self.resize(640, 300)
+        self.resize(640, 260)
 
+        self.edit_my_ip = QLineEdit("127.0.0.1")
+        self.edit_my_ip.setToolTip("This station's IP as the satellite sees it: START first points the TM there "
+                                   "(OUTPUT_ENABLE), so the status comes back")
         self.edit_file = QLineEdit()
         where = "relay" if engine.relay else "upload"
         self.edit_file.setPlaceholderText(f"file to {where} (name at most {file_relay.MAX_NAME} bytes, "
@@ -190,27 +163,10 @@ class UplinkWindow(_DataWindow):
         self.bar = QProgressBar()
         self.bar.setValue(0)
         self.lbl_file = QLabel("")
-
-        self.btn_output_enable = QPushButton("OUTPUT_ENABLE")
         self.btn_start = QPushButton("START")
-        self.btn_data = QPushButton("DATA")
-        self.btn_end = QPushButton("END")
-        self.btn_status = QPushButton("STATUS")
-        self.btn_cancel = QPushButton("CANCEL")
-        self.btn_output_enable.setToolTip("TO_LAB: send the TM frames to this station (port 1235)")
         self.btn_start.setToolTip("Send the whole file: START, DATA, END and the missing chunks again, "
                                   "until the satellite has checked it (press STOP to stop)")
-        self.btn_data.setToolTip("By hand: send the file in 960 B chunks")
-        self.btn_end.setToolTip("By hand: all chunks sent, the satellite lists what is missing or checks the CRC")
-        self.btn_status.setToolTip("Ask for the status again")
-        self.btn_cancel.setToolTip("Drop the transfer on board")
-        cmd = engine.cmd_mid
-        self.btn_output_enable.clicked.connect(self.output_enable)
         self.btn_start.clicked.connect(self.start)
-        self.btn_data.clicked.connect(self.data)
-        self.btn_end.clicked.connect(lambda: self._send(file_relay.end_command(cmd), "END"))
-        self.btn_status.clicked.connect(lambda: self._send(file_relay.status_command(cmd), "STATUS"))
-        self.btn_cancel.clicked.connect(self.cancel)
 
         grid = QGridLayout()
         rows = [("My IP", self.edit_my_ip), ("File", self.edit_file)]
@@ -221,17 +177,12 @@ class UplinkWindow(_DataWindow):
             grid.addWidget(QLabel(name), row, 0)
             grid.addWidget(widget, row, 1)
         grid.addWidget(self.btn_browse, 1, 2)
+        grid.addWidget(self.btn_start, len(rows) - 1, 2)
         grid.addWidget(self.lbl_file, len(rows), 0, 1, 3)
-        buttons = QHBoxLayout()
-        for button in (self.btn_output_enable, self.btn_start, self.btn_data, self.btn_end, self.btn_status,
-                       self.btn_cancel):
-            buttons.addWidget(button)
         title = ("Relay: send a file on to another station" if engine.relay
                  else f"Uplink: send a file to {engine.directory.rstrip('/')}")
         box = QGroupBox(title)
-        box_layout = QVBoxLayout(box)
-        box_layout.addLayout(grid)
-        box_layout.addLayout(buttons)
+        box.setLayout(grid)
         self._finish_layout(box)
 
         self.listener = None
@@ -262,22 +213,21 @@ class UplinkWindow(_DataWindow):
             self.edit_file.setText(path)
             self._load_upload()
 
-    def output_enable(self):
-        try:
-            packet = file_relay.output_enable_command(self._my_ip())
-        except ValueError as exc:
-            self._status(str(exc), ok=False)
-            return False
-        return self._send(packet, f"OUTPUT_ENABLE {self._my_ip()}")
-
     def start(self):
-        """The whole transfer; pressed (as STOP) while it runs: stop and CANCEL on board."""
+        """OUTPUT_ENABLE, then the whole transfer; pressed (as STOP) while it runs: stop and CANCEL."""
         if self.busy():
             self.worker.stop()
             self._status("stopping...")
             return False
         u = self._load_upload()
         if u is None:
+            return False
+        try:
+            enable = file_relay.output_enable_command(self.edit_my_ip.text().strip())
+        except ValueError as exc:
+            self._status(str(exc), ok=False)
+            return False
+        if not self._send(enable, "OUTPUT_ENABLE"):
             return False
         self._set_progress(0, u.size)
         tag = self.spin_tag.value()
@@ -301,43 +251,7 @@ class UplinkWindow(_DataWindow):
         self.btn_start.setText("START")
         self._status(message, ok)
 
-    def data(self):
-        if self.chunks is not None and self.chunks.isRunning():
-            self.chunks.stop = True
-            return False
-        u = self._load_upload()
-        if u is None:
-            return False
-        offsets = file_relay.plan_chunks(u.size)
-        self._status(f"DATA: sending all {len(offsets)} chunk(s)")
-        self.btn_data.setText("STOP DATA")
-        self.chunks = ChunkSender(self.sender, u, offsets, self.engine.cmd_mid)
-        self.chunks.progress.connect(self._chunk_progress)
-        self.chunks.done.connect(self._data_done)
-        self.chunks.start()
-        return True
-
-    def _chunk_progress(self, i, n):
-        self._set_progress(i, n)
-        self.lbl_status.setText(f"DATA {i}/{n}")
-
-    def _data_done(self, sent, error):
-        self.btn_data.setText("DATA")
-        if error:
-            self._status(f"DATA: {sent} chunk(s) sent, then {error}", ok=False)
-        else:
-            self._status(f"DATA: {sent} chunk(s) sent. Send END next.")
-
-    def cancel(self):
-        if self.busy():
-            self.worker.stop()  # the job sends CANCEL as it stops
-            return True
-        return self._send(file_relay.cancel_command(self.engine.cmd_mid), "CANCEL")
-
     def closeEvent(self, event):  # noqa: N802 - Qt name
-        if self.chunks is not None:
-            self.chunks.stop = True
-            self.chunks.wait(2000)
         if self.listener is not None:
             self.listener.runs = False
             self.listener.wait(2000)
@@ -348,81 +262,42 @@ class DownlinkWindow(_DataWindow):
 
     def __init__(self, host, port, sender=None, parent=None):
         super().__init__("DOWNLINK", host, port, sender, parent)
-        self.resize(640, 300)
-        self.missing = []
-
-        self.edit_my_ip.setToolTip("This station's IP as the satellite sees it (ADD_DEST, REMOVE_DEST)")
-        self.spin_tm_port = QSpinBox()
-        self.spin_tm_port.setRange(1, 65535)
-        self.spin_tm_port.setValue(DEFAULT_TM_PORT)
-        self.spin_tm_port.setToolTip("UDP port this station gets TM frames on")
-        self.edit_crc = QLineEdit()
-        self.edit_crc.setPlaceholderText("CRC-32 of the received file (hex)")
-        self.lbl_received = QLabel("")
-        self.lbl_missing = QLabel("")
-        self.btn_refresh = QPushButton("Refresh")
-        self.btn_refresh.setToolTip("Read the received file's CRC and missing ranges from the DATA telemetry")
-        self.btn_refresh.clicked.connect(self.refresh)
-
+        self.resize(640, 220)
         self.edit_dl_file = QLineEdit()
-        self.edit_dl_file.setPlaceholderText("file on board, full path (e.g. /cf/relay/x.bin)")
+        self.edit_dl_file.setPlaceholderText("file on board, full path (e.g. /cf/inbox/x.bin)")
         self.btn_start = QPushButton("START")
         self.btn_start.setToolTip("The satellite sends this file down (0x08C0); RESEND and DONE follow by "
                                   "themselves (keep the DATA telemetry window open; press STOP to stop)")
         self.btn_start.clicked.connect(self.start)
-
-        self.btn_add_dest = QPushButton("ADD_DEST")
-        self.btn_done = QPushButton("DONE")
-        self.btn_remove_dest = QPushButton("REMOVE_DEST")
-        self.btn_resend = QPushButton("RESEND")
-        self.btn_add_dest.setToolTip("TO_LAB: also send the TM frames to My IP : TM port")
-        self.btn_done.setToolTip("File received: the satellite compares the CRC and closes the file")
-        self.btn_remove_dest.setToolTip("TO_LAB: stop sending the TM frames to My IP : TM port")
-        self.btn_resend.setToolTip("Ask for the missing ranges again (up to 64)")
-        self.btn_add_dest.clicked.connect(lambda: self.dest(True))
-        self.btn_done.clicked.connect(self.done_)
-        self.btn_remove_dest.clicked.connect(lambda: self.dest(False))
-        self.btn_resend.clicked.connect(self.resend)
+        self.lbl_received = QLabel("")
+        self.lbl_missing = QLabel("")
+        self.lbl_crc = QLabel("")
 
         grid = QGridLayout()
-        grid.addWidget(QLabel("My IP"), 0, 0)
-        grid.addWidget(self.edit_my_ip, 0, 1)
-        grid.addWidget(QLabel("TM port"), 1, 0)
-        grid.addWidget(self.spin_tm_port, 1, 1)
-        grid.addWidget(QLabel("CRC-32"), 2, 0)
-        grid.addWidget(self.edit_crc, 2, 1)
-        grid.addWidget(self.btn_refresh, 2, 2)
-        grid.addWidget(self.lbl_received, 3, 0, 1, 3)
-        grid.addWidget(self.lbl_missing, 4, 0, 1, 3)
-        dl_row = QHBoxLayout()
-        dl_row.addWidget(QLabel("Filename"))
-        dl_row.addWidget(self.edit_dl_file, 1)
-        dl_row.addWidget(self.btn_start)
-        buttons = QHBoxLayout()
-        for button in (self.btn_add_dest, self.btn_done, self.btn_remove_dest, self.btn_resend):
-            buttons.addWidget(button)
+        grid.addWidget(QLabel("Filename"), 0, 0)
+        grid.addWidget(self.edit_dl_file, 0, 1)
+        grid.addWidget(self.btn_start, 0, 2)
+        grid.addWidget(self.lbl_received, 1, 0, 1, 3)
+        grid.addWidget(self.lbl_missing, 2, 0, 1, 3)
+        grid.addWidget(self.lbl_crc, 3, 0, 1, 3)
         box = QGroupBox("Downlink: get a file on board")
-        box_layout = QVBoxLayout(box)
-        box_layout.addLayout(grid)
-        box_layout.addLayout(dl_row)
-        box_layout.addLayout(buttons)
+        box.setLayout(grid)
         self._finish_layout(box)
         self.refresh()
 
     def refresh(self):
-        """The received file's CRC and missing ranges, from the DATA telemetry window."""
+        """The received file, from the DATA telemetry window."""
         rx = (file_relay.read_state() or {}).get("receive")
         if not rx:
             self.lbl_received.setText("Received: nothing yet (DATA telemetry window)")
             self.lbl_missing.setText("")
-            self.missing = []
+            self.lbl_crc.setText("")
             return
-        self.missing = [tuple(g) for g in rx.get("missing") or []]
+        missing = rx.get("missing") or []
         self.lbl_received.setText(f"Received: {rx['name']} {rx['received']}/{rx['size']} B, {rx['state']}")
-        self.lbl_missing.setText(f"Missing: {len(self.missing)} range(s)" if self.missing else "Missing: none")
+        self.lbl_missing.setText(f"Missing: {len(missing)} range(s)" if missing else "Missing: none")
         crc = rx.get("file_crc")
-        if crc is not None and rx.get("state") == file_rx.COMPLETE:
-            self.edit_crc.setText(f"{crc:08x}")
+        self.lbl_crc.setText(f"CRC-32: {crc:08x}" if crc is not None else "CRC-32: -")
 
     def start(self):
         """START, then RESEND / DONE by themselves; pressed (as STOP) while it runs: stop."""
@@ -450,41 +325,6 @@ class DownlinkWindow(_DataWindow):
         self.btn_start.setText("START")
         self.refresh()
         self._status(message, ok)
-
-    def dest(self, add):
-        build = file_rx.add_dest_command if add else file_rx.remove_dest_command
-        try:
-            packet = build(self._my_ip(), self.spin_tm_port.value())
-        except ValueError as exc:
-            self._status(str(exc), ok=False)
-            return False
-        name = "ADD_DEST" if add else "REMOVE_DEST"
-        return self._send(packet, f"{name} {self._my_ip()}:{self.spin_tm_port.value()}")
-
-    def done_(self):
-        self.refresh()
-        text = self.edit_crc.text().strip().lower().removeprefix("0x")
-        try:
-            crc = int(text, 16)
-            if not 0 <= crc <= 0xFFFFFFFF:
-                raise ValueError
-        except ValueError:
-            self._status("DONE needs the CRC-32 of the received file (8 hex digits)", ok=False)
-            return False
-        return self._send(file_rx.done_command(crc), f"DONE crc {crc:08x}")
-
-    def resend(self):
-        self.refresh()
-        if not self.missing:
-            self._status("RESEND: nothing is missing", ok=False)
-            return False
-        ranges = self.missing[:MAX_RESENDS]
-        for off, length in ranges:
-            if not self._send(file_rx.resend_command(off, length), f"RESEND {off}+{length}"):
-                return False
-            time.sleep(file_relay.CMD_GAP)
-        self._status(f"RESEND: {len(ranges)} range(s) asked again")
-        return True
 
 
 class FileRelayCommand(QDialog):

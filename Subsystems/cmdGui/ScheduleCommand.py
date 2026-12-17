@@ -7,7 +7,7 @@
     Rate        seconds between HK requests, 0 = stop
     SET_RATE    send it        DEFAULT  the app's rate after a cFS restart
 
-SCH_LAB answers only on the satellite console; the MESL HK Rate telemetry page shows the
+SCH_LAB answers only on the satellite console; the HK Rate telemetry page shows the
 app's HK arriving at the new rate. Opened from the MESL APP command page (SET_RATE row): the
 report puts HK rate changes "through MESL_APP", but the command itself goes straight to
 SCH_LAB on MID 0x1886.
@@ -126,7 +126,11 @@ class ScheduleCommand(QDialog):
         if error:
             self._status(f"{what} not sent: {error}", ok=False)
             return False
-        self._status(f"{what} sent to {self.host}:{self.port} (watch HK {tlm:#06x} on the MESL HK Rate page)")
+        try:
+            sch_lab.record_rate(request, rate)  # the HK Rate page shows it as Set Rate
+        except OSError as exc:
+            print(f"SET_RATE: cannot record the rate: {exc}")
+        self._status(f"{what} sent to {self.host}:{self.port} (watch HK {tlm:#06x} on the HK Rate page)")
         return True
 
     def set_default(self):
