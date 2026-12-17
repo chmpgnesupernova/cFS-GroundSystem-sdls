@@ -258,6 +258,7 @@ class FileReceiver:
         self.end_crc = None  # CRC from the END segment
         self.file_crc = None  # CRC of the rebuilt file
         self.verified = False  # COMPLETE and the CRC matched END (False: END never came)
+        self.started = None  # unix time of the current file's START
         self.ranges = Ranges()
         self.path = None
         self.part_path = None
@@ -296,8 +297,8 @@ class FileReceiver:
         seg = parse_segment(packet)
         if seg is None or seg.mid not in self.mids:
             return None
-        if self.dest_tag is not None and seg.dest_tag != self.dest_tag:
-            return None
+        if self.dest_tag is not None and seg.dest_tag != self.dest_tag and seg.mid != FILE_DL_SEG_TLM_MID:
+            return None  # DestTag picks the relay files (0x08C3); a DL_START file (0x08C0, tag 0) is always ours
         self.last_segment_time = time.monotonic()
         if seg.type == TYPE_START:
             self._start(seg)
@@ -323,6 +324,7 @@ class FileReceiver:
         self.ranges = Ranges()
         self.end_crc = self.file_crc = None
         self.verified = False
+        self.started = time.time()  # unix time of this file's START
         self._fh = open(self.part_path, "w+b")
         self._fh.truncate(self.size)
         self.state = RECEIVING

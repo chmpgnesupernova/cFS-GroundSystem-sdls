@@ -59,18 +59,28 @@ class RoutingService(QThread):
 
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 
+        # UDP first: a second Ground System on the same port must not take over the zmq address.
+        # (Binding it anyway would leave every page opened afterwards listening to this silent
+        # RoutingService instead of the one that gets the TM.)
+        self.port = gs_instance.tm_port() if udp_recv_port is None else udp_recv_port
+        self.bind_error = None
+        try:
+            self.sock.bind(('', self.port))
+        except OSError as exc:
+            self.bind_error = exc
+
         # Init zeroMQ
         self.context = zmq.Context()
         self.publisher = self.context.socket(zmq.PUB)
-        self.publisher.bind(gs_instance.ipc_address())
+        if self.bind_error is None:
+            self.publisher.bind(gs_instance.ipc_address())
 
     # Run thread
     def run(self):
         # Init udp socket
-        port = gs_instance.tm_port() if udp_recv_port is None else udp_recv_port
-        try:
-            self.sock.bind(('', port))
-        except OSError as exc:
+        port = self.port
+        if self.bind_error is not None:
+            exc = self.bind_error
             print(f"RoutingService: cannot receive TM on UDP {port}: {exc}\n"
                   f"  Another program uses this port (another Ground System on it?). Stop it, or start\n"
                   f"  this Ground System on another port: python3 GroundSystem.py --instance <port>")

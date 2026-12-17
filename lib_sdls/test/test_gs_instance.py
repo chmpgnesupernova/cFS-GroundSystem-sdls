@@ -196,13 +196,13 @@ class WindowsFollowTheInstanceTest(unittest.TestCase):
             self.addCleanup(os.remove, path)
             MiniCmdUtil("127.0.0.1", 9, "LE", "0x1882", 0)
 
-    def test_file_relay_add_dest_port_is_the_instance_port(self):
-        from test_file_relay import CMD_PAGE, load  # noqa: PLC0415
+    def test_hk_rate_file_is_per_instance(self):
+        import sch_lab  # noqa: PLC0415
 
-        with clean_env(GS_INSTANCE="1245"), offset_file():
-            mod = load(CMD_PAGE)
-        self.assertEqual(mod.DEFAULT_TM_PORT, 1245)
-
+        with clean_env(GS_INSTANCE="1245"):
+            self.assertTrue(str(sch_lab.rates_path()).endswith("-1245.json"))
+        with clean_env():
+            self.assertFalse(str(sch_lab.rates_path()).endswith("-1245.json"))
 
 if __name__ == "__main__":
     unittest.main()

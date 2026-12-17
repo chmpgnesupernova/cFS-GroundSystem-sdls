@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
-"""File telemetry: one display, Transmit above Receive.
+"""DATA telemetry: the file being sent down, saved to the output folder
+(lib_sdls/file_rx.FileReceiver).
 
-    Transmit  relay status 0x08C2: how the uplinked file is doing on board (state, bytes,
-              CRC check, missing ranges the uplink must send again)
-    Receive   file segments with this station's DestTag: the file being sent down, saved to
-              the output folder (lib_sdls/file_rx.FileReceiver)
-                0x08C3  relay downlink, DestTag from the relay START
-                0x08C0  downlink asked with DL_START, always DestTag 0
+    0x08C0  downlink asked with START (DATA command, DOWNLINK): always received
+    0x08C3  relay downlink: received only when its DestTag is this station's
 
-Opened from the Telemetry System main page ("File"). Packets come from RoutingService
+ADD_DEST / REMOVE_DEST (TO_LAB 0x1880 CC 7 / 8, My IP : this instance's TM port) add or remove
+this station as an extra TM destination: a second ground station (e.g. TM 1245) gets no TM,
+and so no relayed file, until it is added. Sent as TC to --sat:--sat-port (default
+127.0.0.1:1234). The main station (TM 1235) gets the TM from OUTPUT_ENABLE already and must not
+be added (it would get every frame twice).
+
+The relay status 0x08C2 is not shown here (the RELAY command window has its own progress)
+but goes into the state file like the received file.
+
+Opened from the Telemetry System main page ("DATA"). Packets come from RoutingService
 over zmq, already joined across TM frames. The display writes a small state file
-(lib_sdls/file_relay.state_path) that the File command window reads for DATA (gaps),
-DONE (CRC) and RESEND (missing ranges).
+(lib_sdls/file_relay.state_path) that the DATA command windows read: DOWNLINK START follows
+the file there and sends RESEND and DONE by itself.
 """
 
 import argparse
@@ -23,7 +29,7 @@ from pathlib import Path
 import zmq
 from PyQt5.QtCore import QThread, pyqtSignal
 from PyQt5.QtWidgets import (QApplication, QDialog, QFileDialog, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
-                             QLineEdit, QPlainTextEdit, QProgressBar, QPushButton, QSpinBox, QVBoxLayout)
+                             QLineEdit, QProgressBar, QPushButton, QSpinBox, QVBoxLayout)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib_sdls"))
 import file_relay  # noqa: E402
@@ -31,7 +37,6 @@ import gs_instance  # noqa: E402
 import file_rx  # noqa: E402
 
 DEFAULT_OUT = Path.home() / "gs_received"
-MAX_GAPS_SHOWN = 32
 
 
 def subscriptions(sub):
@@ -42,13 +47,6 @@ def subscriptions(sub):
         base = "GroundSystem.Spacecraft1.TelemetryPackets"
     mids = (file_rx.FILE_RELAY_STATUS_TLM_MID,) + file_rx.SEGMENT_MIDS
     return [f"{base}.{hex(mid)}" for mid in mids]
-
-
-def format_gaps(gaps, limit=MAX_GAPS_SHOWN):
-    lines = [f"{off:>9}  +{length}" for off, length in list(gaps)[:limit]]
-    if len(gaps) > limit:
-        lines.append(f"... {len(gaps) - limit} more")
-    return "\n".join(lines)
 
 
 class TlmReceiver(QThread):
@@ -74,44 +72,23 @@ class TlmReceiver(QThread):
 
 class FileRelayTelemetry(QDialog):
 
-    def __init__(self, topics=(), out_dir=DEFAULT_OUT, dest_tag=2, state_path=None, parent=None):
+    def __init__(self, topics=(), out_dir=DEFAULT_OUT, dest_tag=2, state_path=None, sat=("127.0.0.1", 1234),
+                 sender=None, parent=None):
         super().__init__(parent)
+        self.sat, self.sender = sat, sender  # TC sender made at the first ADD_DEST / REMOVE_DEST
         self.state_path = state_path
         self.transmit = None  # last relay status
         self.status_count = 0
         self.segment_counts = {file_rx.TYPE_START: 0, file_rx.TYPE_DATA: 0, file_rx.TYPE_END: 0}
-        self.setWindowTitle(gs_instance.title("File"))
-        self.resize(640, 720)
-
-        # --- Transmit (0x08C2) ---
-        self.tx_state = QLabel("-")
-        self.tx_file = QLabel("-")
-        self.tx_tag = QLabel("-")
-        self.tx_bar = QProgressBar()
-        self.tx_bytes = QLabel("-")
-        self.tx_crc = QLabel("-")
-        self.tx_gaps = QLabel("-")
-        self.tx_gap_list = QPlainTextEdit()
-        self.tx_gap_list.setReadOnly(True)
-        self.tx_gap_list.setMaximumHeight(90)
-        self.tx_updated = QLabel("no status yet")
-        tx = QGridLayout()
-        for row, (name, widget) in enumerate((("State", self.tx_state), ("File", self.tx_file),
-                                              ("DestTag", self.tx_tag), ("Progress", self.tx_bar),
-                                              ("Bytes on board", self.tx_bytes), ("CRC-32", self.tx_crc),
-                                              ("Missing", self.tx_gaps), ("", self.tx_gap_list),
-                                              ("Updated", self.tx_updated))):
-            tx.addWidget(QLabel(name), row, 0)
-            tx.addWidget(widget, row, 1)
-        tx_box = QGroupBox(f"Transmit: relay status ({hex(file_rx.FILE_RELAY_STATUS_TLM_MID)})")
-        tx_box.setLayout(tx)
+        self.setWindowTitle(gs_instance.title("DATA"))
+        self.resize(640, 420)
 
         # --- Receive (0x08C0, 0x08C3) ---
         self.spin_tag = QSpinBox()
         self.spin_tag.setRange(0, 255)
         self.spin_tag.setValue(dest_tag)
         self.spin_tag.setToolTip("Keep only segments for this DestTag "
-                                 "(0: the file asked with DL_START, on 0x08C0)")
+                                 "on 0x08C3 (the file asked with START, 0x08C0, is always kept)")
         self.spin_tag.valueChanged.connect(self._set_tag)
         self.edit_out = QLineEdit(str(out_dir))
         self.btn_out = QPushButton("Browse...")
@@ -123,9 +100,6 @@ class FileRelayTelemetry(QDialog):
         self.rx_bytes = QLabel("-")
         self.rx_crc = QLabel("-")
         self.rx_gaps = QLabel("-")
-        self.rx_gap_list = QPlainTextEdit()
-        self.rx_gap_list.setReadOnly(True)
-        self.rx_gap_list.setMaximumHeight(90)
         self.rx_saved = QLabel("-")
         self.rx_segments = QLabel("-")
         out_row = QHBoxLayout()
@@ -139,10 +113,34 @@ class FileRelayTelemetry(QDialog):
         for row, (name, widget) in enumerate((("State", self.rx_state), ("File", self.rx_file),
                                               ("Progress", self.rx_bar), ("Bytes received", self.rx_bytes),
                                               ("CRC-32", self.rx_crc), ("Missing", self.rx_gaps),
-                                              ("", self.rx_gap_list), ("Saved", self.rx_saved),
+                                              ("Saved", self.rx_saved),
                                               ("Segments", self.rx_segments)), start=2):
             rx.addWidget(QLabel(name), row, 0)
             rx.addWidget(widget, row, 1)
+        self.edit_my_ip = QLineEdit("127.0.0.1")
+        self.edit_my_ip.setToolTip("This station's IP as the satellite sees it")
+        self.tm_port = gs_instance.tm_port()
+        self.btn_add_dest = QPushButton("ADD_DEST")
+        self.btn_remove_dest = QPushButton("REMOVE_DEST")
+        self.btn_add_dest.setToolTip(f"TO_LAB: also send the TM frames to My IP : {self.tm_port} "
+                                     "(for a second station; the main station TM 1235 already gets them)")
+        self.btn_remove_dest.setToolTip(f"TO_LAB: stop sending the TM frames to My IP : {self.tm_port}")
+        for button in (self.btn_add_dest, self.btn_remove_dest):
+            button.setAutoDefault(False)
+        self.btn_add_dest.clicked.connect(lambda: self.dest(True))
+        self.btn_remove_dest.clicked.connect(lambda: self.dest(False))
+        self.lbl_dest = QLabel("")
+        self.lbl_dest.setWordWrap(True)
+        dest_row = QHBoxLayout()
+        dest_row.addWidget(self.edit_my_ip, 1)
+        dest_row.addWidget(QLabel(f"TM port {self.tm_port}"))
+        dest_buttons = QHBoxLayout()
+        dest_buttons.addWidget(self.btn_add_dest)
+        dest_buttons.addWidget(self.btn_remove_dest)
+        rx.addWidget(QLabel("My IP"), 10, 0)
+        rx.addLayout(dest_row, 10, 1)
+        rx.addLayout(dest_buttons, 11, 1)
+        rx.addWidget(self.lbl_dest, 12, 0, 1, 2)
         rx_box = QGroupBox(f"Receive: file segments ({', '.join(hex(m) for m in file_rx.SEGMENT_MIDS)})")
         rx_box.setLayout(rx)
 
@@ -154,7 +152,6 @@ class FileRelayTelemetry(QDialog):
         bottom.addWidget(self.btn_close)
 
         layout = QVBoxLayout(self)
-        layout.addWidget(tx_box)
         layout.addWidget(rx_box)
         layout.addLayout(bottom)
 
@@ -190,7 +187,6 @@ class FileRelayTelemetry(QDialog):
                 return
             self.transmit = status
             self.status_count += 1
-            self._show_transmit()
             self._write_state()
         elif mid in file_rx.SEGMENT_MIDS:
             if self.receiver.state != file_rx.RECEIVING:  # a new file goes to the folder shown now
@@ -205,25 +201,6 @@ class FileRelayTelemetry(QDialog):
             self._write_state()
 
     # --- display ---
-
-    def _show_transmit(self):
-        s = self.transmit
-        self.tx_state.setText(s["state"])
-        self.tx_file.setText(s["name"] or "-")
-        self.tx_tag.setText(str(s["dest_tag"]))
-        self.tx_bar.setMaximum(max(s["size"], 1))
-        self.tx_bar.setValue(min(s["received"], s["size"]))
-        self.tx_bytes.setText(f"{s['received']} / {s['size']} B")
-        if s["state"] in ("COMPLETE", "FAILED"):
-            match = "match" if s["file_crc"] == s["expected_crc"] else "MISMATCH"
-            self.tx_crc.setText(f"expected {s['expected_crc']:08x}, on board {s['file_crc']:08x} ({match})")
-        else:
-            self.tx_crc.setText(f"expected {s['expected_crc']:08x}")
-        shown = len(s["gaps"])
-        self.tx_gaps.setText(f"{s['total_gaps']} range(s)" + (f", first {shown} below" if shown < s["total_gaps"]
-                                                               else ""))
-        self.tx_gap_list.setPlainText(format_gaps(s["gaps"]))
-        self.tx_updated.setText(f"{time.strftime('%H:%M:%S')} (status #{self.status_count})")
 
     def _show_receive(self):
         r = self.receiver
@@ -251,7 +228,6 @@ class FileRelayTelemetry(QDialog):
         self.rx_crc.setText(", ".join(parts) or "-")
         gaps = r.missing()
         self.rx_gaps.setText(f"{len(gaps)} range(s)" if gaps else "none")
-        self.rx_gap_list.setPlainText(format_gaps(gaps))
         if r.state == file_rx.COMPLETE:
             self.rx_saved.setText(str(r.path))
         elif r.state == file_rx.CRC_MISMATCH:
@@ -267,7 +243,35 @@ class FileRelayTelemetry(QDialog):
         except OSError as exc:
             print(f"File: cannot write {self.state_path or file_relay.state_path()}: {exc}")
 
+    # --- this station as a TM destination ---
+
+    def dest(self, add):
+        """ADD_DEST / REMOVE_DEST My IP : this instance's TM port."""
+        ip, name = self.edit_my_ip.text().strip(), "ADD_DEST" if add else "REMOVE_DEST"
+        build = file_rx.add_dest_command if add else file_rx.remove_dest_command
+        try:
+            packet = build(ip, self.tm_port)
+        except ValueError as exc:
+            return self._dest_status(str(exc), ok=False)
+        if self.sender is None:
+            self.sender = file_relay.TcSender(*self.sat, source="FileRelayTlm")
+        error = self.sender.send(packet)
+        if error:
+            return self._dest_status(f"{name} not sent: {error}", ok=False)
+        note = " (TM 1235: if My IP is also the OUTPUT_ENABLE IP, every frame now comes twice)" \
+            if add and self.tm_port == gs_instance.DEFAULT_PORT else ""
+        return self._dest_status(f"{name} {ip}:{self.tm_port} sent to {self.sat[0]}:{self.sat[1]}{note}",
+                                 ok=not note)
+
+    def _dest_status(self, text, ok=True):
+        print(text)
+        self.lbl_dest.setText(text)
+        self.lbl_dest.setStyleSheet("color: green;" if ok else "color: red;")
+        return ok
+
     def closeEvent(self, event):  # noqa: N802 - Qt name
+        if self.sender is not None:
+            self.sender.close()
         if self.thread is not None:
             self.thread.runs = False
             self.thread.wait(2000)
@@ -276,10 +280,12 @@ class FileRelayTelemetry(QDialog):
 
 
 def parse_args(argv=None):
-    parser = argparse.ArgumentParser(description="File telemetry")
+    parser = argparse.ArgumentParser(description="DATA telemetry")
     parser.add_argument("--sub", default="GroundSystem")
     parser.add_argument("--out", default=os.environ.get("GS_FILE_RELAY_OUT", str(DEFAULT_OUT)))
     parser.add_argument("--tag", type=int, default=2)
+    parser.add_argument("--sat", default="127.0.0.1", help="satellite address for ADD_DEST / REMOVE_DEST")
+    parser.add_argument("--sat-port", type=int, default=1234)
     args, _ = parser.parse_known_args(argv)  # the Telemetry System also passes --title, --appid, ...
     return args
 
@@ -287,7 +293,7 @@ def parse_args(argv=None):
 if __name__ == "__main__":
     args = parse_args()
     app = QApplication(sys.argv)
-    page = FileRelayTelemetry(subscriptions(args.sub), Path(args.out), args.tag)
+    page = FileRelayTelemetry(subscriptions(args.sub), Path(args.out), args.tag, sat=(args.sat, args.sat_port))
     page.show()
     page.raise_()
     sys.exit(app.exec_())
