@@ -665,6 +665,32 @@ class TelemetryWindowTest(WindowBase):
         self.assertEqual(self.page.rx_file.text(), "relayed.bin (3000 B, relay 0x8c3)")
         self.assertEqual((self.out / "relayed.bin").read_bytes(), b"r" * 3000)
 
+    def test_add_and_remove_dest_for_this_station(self):
+        import gs_instance  # noqa: PLC0415
+
+        sat = FakeSat()
+        old = os.environ.get(gs_instance.ENV)
+        os.environ[gs_instance.ENV] = "1245"
+        try:
+            page = self.mod.FileRelayTelemetry((), out_dir=self.out, dest_tag=2, sender=sat)
+        finally:
+            os.environ.pop(gs_instance.ENV) if old is None else os.environ.__setitem__(gs_instance.ENV, old)
+        self.addCleanup(page.receiver.close)
+        page.edit_my_ip.setText("10.0.0.9")
+        page.btn_add_dest.click()
+        page.btn_remove_dest.click()
+        self.assertEqual(sat.packets, [file_rx.add_dest_command("10.0.0.9", 1245),
+                                       file_rx.remove_dest_command("10.0.0.9", 1245)])
+        self.assertIn("REMOVE_DEST 10.0.0.9:1245 sent", page.lbl_dest.text())
+        # the main station (TM 1235): sent, with a warning about frames coming twice
+        main = self.mod.FileRelayTelemetry((), out_dir=self.out, dest_tag=2, sender=FakeSat())
+        self.addCleanup(main.receiver.close)
+        main.btn_add_dest.click()
+        self.assertIn("every frame now comes twice", main.lbl_dest.text())
+        page.edit_my_ip.setText("1234567890.1234567")  # too long: not sent
+        page.btn_add_dest.click()
+        self.assertEqual(len(sat.packets), 2)
+
     def test_subscriptions_from_the_telemetry_system(self):
         sub = self.mod.subscriptions
         self.assertEqual(sub("GroundSystem.0x8c2"),

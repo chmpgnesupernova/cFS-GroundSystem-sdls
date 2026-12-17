@@ -8,6 +8,7 @@ ipc:///tmp/GroundSystem endpoint).
 """
 
 import contextlib
+import io
 import os
 import pathlib
 import socket
@@ -155,6 +156,7 @@ class RoutingServiceTest(unittest.TestCase):
         self.log = stack.enter_context(private_link())
         module, self.signal = stack.enter_context(routing_service_module())
         module.udp_recv_port = 0  # any free port
+        self.module = module
         self.service = module.RoutingService()
         self.publisher = self.service.publisher
         threading.Thread(target=self.service.run, daemon=True).start()
@@ -192,6 +194,22 @@ class RoutingServiceTest(unittest.TestCase):
         entry = read_log(self.log)[-1]
         self.assertEqual((entry["dir"], entry["result"], entry["src"], entry["host"]),
                          ("TM", "OK", "RoutingService", "127.0.0.1"))
+
+    def test_a_second_one_on_the_same_port_leaves_the_zmq_address_alone(self):
+        # A second Ground System on the same TM port: no UDP, so it must not take over the zmq
+        # address the pages subscribe to (they would hear nothing; seen 2026-12-17 with RELAY).
+        self.assertEqual(self.publisher.endpoint, self.module.gs_instance.ipc_address())
+        self.module.udp_recv_port = self.addr[1]
+        second = self.module.RoutingService()
+        self.addCleanup(second.sock.close)
+        self.assertIsInstance(second.bind_error, OSError)
+        self.assertFalse(hasattr(second.publisher, "endpoint"))  # never bound
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            second.run()  # returns at once
+        self.assertIn(f"cannot receive TM on UDP {self.addr[1]}", out.getvalue())
+        self.tx.sendto(self.frame([make_spp(0x100, b"ok")]), self.addr)  # the first one still publishes
+        self._wait(lambda: len(self.publisher.sent) == 1)
 
     def test_a_datagram_that_is_not_a_frame_is_dropped(self):
         self.tx.sendto(b"Test tlm message", self.addr)  # what TlmUDPSender.py sends
