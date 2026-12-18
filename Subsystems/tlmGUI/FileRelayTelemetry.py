@@ -5,10 +5,12 @@
     0x08C0  downlink asked with START (DATA command, DOWNLINK): always received
     0x08C3  relay downlink: received only when its DestTag is this station's
 
-ADD_DEST / REMOVE_DEST (TO_LAB 0x1880 CC 7 / 8, My IP : this instance's TM port) add or remove
-this station as an extra TM destination: a second ground station (e.g. TM 1245) gets no TM,
-and so no relayed file, until it is added. Sent as TC to --sat:--sat-port (default
-127.0.0.1:1234). The main station (TM 1235) gets the TM from OUTPUT_ENABLE already and must not
+ADD_DEST / REMOVE_DEST (TO_LAB 0x1880 CC 7 / 8, DEST : this instance's TM port) add or
+remove a station as an extra TM destination: a second ground station (e.g. TM 1245) gets no TM,
+and so no relayed file, until it is added. Sent as TC to SAT : --sat-port (1234). SAT starts as
+the satellite IP this Ground System detected (RoutingService, the TM source address:
+gs_instance.spacecraft_file), 127.0.0.1 until it detects one, or --sat when given; it can be
+changed by hand. The main station (TM 1235) gets the TM from OUTPUT_ENABLE already and must not
 be added (it would get every frame twice).
 
 The relay status 0x08C2 is not shown here (the RELAY command window has its own progress)
@@ -21,13 +23,14 @@ the file there and sends RESEND and DONE by itself.
 """
 
 import argparse
+import ipaddress
 import os
 import sys
 import time
 from pathlib import Path
 
 import zmq
-from PyQt5.QtCore import QThread, pyqtSignal
+from PyQt5.QtCore import QThread, QTimer, pyqtSignal
 from PyQt5.QtWidgets import (QApplication, QDialog, QFileDialog, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
                              QLineEdit, QProgressBar, QPushButton, QSpinBox, QVBoxLayout)
 
@@ -72,10 +75,14 @@ class TlmReceiver(QThread):
 
 class FileRelayTelemetry(QDialog):
 
-    def __init__(self, topics=(), out_dir=DEFAULT_OUT, dest_tag=2, state_path=None, sat=("127.0.0.1", 1234),
+    def __init__(self, topics=(), out_dir=DEFAULT_OUT, dest_tag=2, state_path=None, sat=(None, 1234),
                  sender=None, parent=None):
         super().__init__(parent)
-        self.sat, self.sender = sat, sender  # TC sender made at the first ADD_DEST / REMOVE_DEST
+        # SAT: sat[0], or else the IP the RoutingService detected (followed until SAT is edited).
+        self.sat_port, self.sat_auto = sat[1], sat[0] is None
+        self.spacecraft = topics[0].split(".")[1] if topics and topics[0].count(".") >= 2 else "Spacecraft1"
+        # TC sender made at the first ADD_DEST / REMOVE_DEST (again when SAT changes); a given one is kept
+        self.sender, self.sender_given, self.sender_host = sender, sender is not None, None
         self.state_path = state_path
         self.transmit = None  # last relay status
         self.status_count = 0
@@ -117,30 +124,42 @@ class FileRelayTelemetry(QDialog):
                                               ("Segments", self.rx_segments)), start=2):
             rx.addWidget(QLabel(name), row, 0)
             rx.addWidget(widget, row, 1)
-        self.edit_my_ip = QLineEdit("127.0.0.1")
-        self.edit_my_ip.setToolTip("This station's IP as the satellite sees it")
+        self.edit_sat = QLineEdit(sat[0] or gs_instance.spacecraft_ip(self.spacecraft) or "127.0.0.1")
+        self.edit_sat.setToolTip("Satellite IP the ADD_DEST / REMOVE_DEST TC goes to "
+                                 "(default: the one this Ground System detected)")
+        self.edit_dest = QLineEdit("127.0.0.1")
+        self.edit_dest.setToolTip("IP of the station to add or remove as a TM destination, as the satellite sees it")
         self.tm_port = gs_instance.tm_port()
         self.btn_add_dest = QPushButton("ADD_DEST")
         self.btn_remove_dest = QPushButton("REMOVE_DEST")
-        self.btn_add_dest.setToolTip(f"TO_LAB: also send the TM frames to My IP : {self.tm_port} "
+        self.btn_add_dest.setToolTip(f"TO_LAB: also send the TM frames to DEST : {self.tm_port} "
                                      "(for a second station; the main station TM 1235 already gets them)")
-        self.btn_remove_dest.setToolTip(f"TO_LAB: stop sending the TM frames to My IP : {self.tm_port}")
+        self.btn_remove_dest.setToolTip(f"TO_LAB: stop sending the TM frames to DEST : {self.tm_port}")
         for button in (self.btn_add_dest, self.btn_remove_dest):
             button.setAutoDefault(False)
         self.btn_add_dest.clicked.connect(lambda: self.dest(True))
         self.btn_remove_dest.clicked.connect(lambda: self.dest(False))
         self.lbl_dest = QLabel("")
         self.lbl_dest.setWordWrap(True)
+        sat_row = QHBoxLayout()
+        sat_row.addWidget(self.edit_sat, 1)
+        sat_row.addWidget(QLabel(f"TC port {self.sat_port}"))
         dest_row = QHBoxLayout()
-        dest_row.addWidget(self.edit_my_ip, 1)
+        dest_row.addWidget(self.edit_dest, 1)
         dest_row.addWidget(QLabel(f"TM port {self.tm_port}"))
         dest_buttons = QHBoxLayout()
         dest_buttons.addWidget(self.btn_add_dest)
         dest_buttons.addWidget(self.btn_remove_dest)
-        rx.addWidget(QLabel("My IP"), 10, 0)
-        rx.addLayout(dest_row, 10, 1)
-        rx.addLayout(dest_buttons, 11, 1)
-        rx.addWidget(self.lbl_dest, 12, 0, 1, 2)
+        rx.addWidget(QLabel("SAT"), 10, 0)
+        rx.addLayout(sat_row, 10, 1)
+        rx.addWidget(QLabel("DEST"), 11, 0)
+        rx.addLayout(dest_row, 11, 1)
+        rx.addLayout(dest_buttons, 12, 1)
+        rx.addWidget(self.lbl_dest, 13, 0, 1, 2)
+        self.sat_timer = QTimer(self)  # SAT follows the detected IP until it is edited
+        self.sat_timer.timeout.connect(self.follow_detected_sat)
+        if self.sat_auto:
+            self.sat_timer.start(1000)
         rx_box = QGroupBox(f"Receive: file segments ({', '.join(hex(m) for m in file_rx.SEGMENT_MIDS)})")
         rx_box.setLayout(rx)
 
@@ -245,22 +264,38 @@ class FileRelayTelemetry(QDialog):
 
     # --- this station as a TM destination ---
 
+    def follow_detected_sat(self):
+        """SAT := the IP the RoutingService detected, unless SAT was typed in by hand."""
+        if self.edit_sat.isModified():
+            self.sat_timer.stop()
+            return
+        ip = gs_instance.spacecraft_ip(self.spacecraft)
+        if ip and ip != self.edit_sat.text():
+            self.edit_sat.setText(ip)
+
     def dest(self, add):
-        """ADD_DEST / REMOVE_DEST My IP : this instance's TM port."""
-        ip, name = self.edit_my_ip.text().strip(), "ADD_DEST" if add else "REMOVE_DEST"
+        """ADD_DEST / REMOVE_DEST DEST : this instance's TM port, sent to SAT."""
+        ip, name = self.edit_dest.text().strip(), "ADD_DEST" if add else "REMOVE_DEST"
+        host = self.edit_sat.text().strip()
+        try:
+            ipaddress.IPv4Address(host)
+        except ValueError:
+            return self._dest_status(f"{name} not sent: SAT {host!r} is not an IPv4 address", ok=False)
         build = file_rx.add_dest_command if add else file_rx.remove_dest_command
         try:
             packet = build(ip, self.tm_port)
         except ValueError as exc:
             return self._dest_status(str(exc), ok=False)
-        if self.sender is None:
-            self.sender = file_relay.TcSender(*self.sat, source="FileRelayTlm")
+        if not self.sender_given and self.sender_host != host:
+            if self.sender is not None:
+                self.sender.close()
+            self.sender, self.sender_host = file_relay.TcSender(host, self.sat_port, source="FileRelayTlm"), host
         error = self.sender.send(packet)
         if error:
             return self._dest_status(f"{name} not sent: {error}", ok=False)
-        note = " (TM 1235: if My IP is also the OUTPUT_ENABLE IP, every frame now comes twice)" \
+        note = " (TM 1235: if DEST is also the OUTPUT_ENABLE IP, every frame now comes twice)" \
             if add and self.tm_port == gs_instance.DEFAULT_PORT else ""
-        return self._dest_status(f"{name} {ip}:{self.tm_port} sent to {self.sat[0]}:{self.sat[1]}{note}",
+        return self._dest_status(f"{name} {ip}:{self.tm_port} sent to {host}:{self.sat_port}{note}",
                                  ok=not note)
 
     def _dest_status(self, text, ok=True):
@@ -284,7 +319,8 @@ def parse_args(argv=None):
     parser.add_argument("--sub", default="GroundSystem")
     parser.add_argument("--out", default=os.environ.get("GS_FILE_RELAY_OUT", str(DEFAULT_OUT)))
     parser.add_argument("--tag", type=int, default=2)
-    parser.add_argument("--sat", default="127.0.0.1", help="satellite address for ADD_DEST / REMOVE_DEST")
+    parser.add_argument("--sat", default=None,
+                        help="SAT: satellite address for ADD_DEST / REMOVE_DEST (default: the detected one)")
     parser.add_argument("--sat-port", type=int, default=1234)
     args, _ = parser.parse_known_args(argv)  # the Telemetry System also passes --title, --appid, ...
     return args

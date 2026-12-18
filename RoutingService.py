@@ -74,6 +74,7 @@ class RoutingService(QThread):
         self.publisher = self.context.socket(zmq.PUB)
         if self.bind_error is None:
             self.publisher.bind(gs_instance.ipc_address())
+            self._record_spacecraft()  # none yet: a file from an earlier run must not be used
 
     # Run thread
     def run(self):
@@ -123,6 +124,7 @@ class RoutingService(QThread):
                         self.spacecraft_names.append(my_hostname_as_bytes)
                         self.signal_update_ip_list.emit(host_ip_address,
                                                         my_hostname_as_bytes)
+                        self._record_spacecraft()
 
                     # Forward each packet using zeroMQ
                     name = self.spacecraft_names[self.ip_addresses_list.index(
@@ -135,6 +137,15 @@ class RoutingService(QThread):
                     print('Ignored socket error for attempt', socket_error_count)
                     socket_error_count += 1
                     sleep(1)
+
+    def _record_spacecraft(self):
+        """The detected spacecraft and their IPs for the pages (gs_instance.spacecraft_file)."""
+        addresses = {name.decode(): ip for name, ip in
+                     zip(self.spacecraft_names[1:], self.ip_addresses_list[1:])}
+        try:
+            gs_instance.record_spacecraft(addresses)
+        except OSError as exc:
+            print(f"RoutingService: cannot write {gs_instance.spacecraft_file()}: {exc}")
 
     # Apply header using hostname and packet id and send msg using zeroMQ
     def forwardMessage(self, datagram, hostName):

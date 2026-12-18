@@ -136,11 +136,19 @@ def routing_service_module():
     sys.modules.update(stubs)
     sys.modules.pop("RoutingService", None)
     sys.path.insert(0, str(REPO))
+    tmp = tempfile.TemporaryDirectory()  # the detected-spacecraft file stays out of /tmp
+    old_file = os.environ.get("GS_SPACECRAFT_FILE")
+    os.environ["GS_SPACECRAFT_FILE"] = str(pathlib.Path(tmp.name) / "spacecraft.json")
     try:
         import RoutingService  # noqa: PLC0415
 
         yield RoutingService, signal
     finally:
+        if old_file is None:
+            os.environ.pop("GS_SPACECRAFT_FILE", None)
+        else:
+            os.environ["GS_SPACECRAFT_FILE"] = old_file
+        tmp.cleanup()
         sys.path.remove(str(REPO))
         for name, module in saved.items():
             if module is None:
@@ -191,9 +199,18 @@ class RoutingServiceTest(unittest.TestCase):
                                   for p in packets])
         self.assertEqual([parts[1] for parts in self.publisher.sent], packets)  # plain Space Packets
         self.assertEqual(self.signal.emitted, [("127.0.0.1", b"Spacecraft1")])
+        # and for the pages (DATA telemetry SAT)
+        self.assertEqual(self.module.gs_instance.spacecraft_ip("Spacecraft1"), "127.0.0.1")
         entry = read_log(self.log)[-1]
         self.assertEqual((entry["dir"], entry["result"], entry["src"], entry["host"]),
                          ("TM", "OK", "RoutingService", "127.0.0.1"))
+
+    def test_a_spacecraft_detected_by_an_earlier_run_is_forgotten_at_start(self):
+        gs = self.module.gs_instance
+        gs.record_spacecraft({"Spacecraft1": "10.9.9.9"})
+        again = self.module.RoutingService()  # another free port
+        self.addCleanup(again.sock.close)
+        self.assertIsNone(gs.spacecraft_ip("Spacecraft1"))
 
     def test_a_second_one_on_the_same_port_leaves_the_zmq_address_alone(self):
         # A second Ground System on the same TM port: no UDP, so it must not take over the zmq

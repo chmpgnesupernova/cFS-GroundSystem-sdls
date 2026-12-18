@@ -11,6 +11,7 @@ Every per-instance resource follows the port, so two instances never share one:
     header offsets              /tmp/OffsetData                    /tmp/OffsetData-<port>
     SDLP log  ($SDLP_LOG)       /tmp/sdlp_link.log                 /tmp/sdlp_link-<port>.log
     File window state           /tmp/gs_file_relay_<uid>.json      /tmp/gs_file_relay_<uid>-<port>.json
+    detected spacecraft         /tmp/gs_spacecraft_<uid>.json      /tmp/gs_spacecraft_<uid>-<port>.json
     SA DB  ($SDLS_SA_DB, SDLS)  /sdls_sa_db                        /sdls_sa_db-<port>
 
 GroundSystem.py calls apply(port) before anything else; the choice reaches every window
@@ -19,6 +20,7 @@ and telemetry windows, MiniCmdUtil and the File windows all use the same instanc
 A variable already set by hand ($SDLP_LOG, ...) is kept.
 """
 
+import json
 import os
 import tempfile
 
@@ -54,6 +56,34 @@ def ipc_address():
 
 def offset_file():
     return f"/tmp/OffsetData{_suffix()}"
+
+
+def spacecraft_file():
+    """The spacecraft this instance's RoutingService has detected, {name: TM source IP}, for the
+    pages that send to the satellite (DATA telemetry SAT). $GS_SPACECRAFT_FILE overrides it."""
+    return os.environ.get("GS_SPACECRAFT_FILE") or f"/tmp/gs_spacecraft_{os.getuid()}{_suffix()}.json"
+
+
+def record_spacecraft(addresses, path=None):
+    """Write {name: IP} (RoutingService: {} at start, then each spacecraft it detects)."""
+    path = path or spacecraft_file()
+    tmp = f"{path}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(addresses, f)
+    os.replace(tmp, path)
+
+
+def spacecraft_ip(name=None, path=None):
+    """The IP RoutingService detected for spacecraft `name` (the first one when that one is not
+    there), or None when none is detected yet."""
+    try:
+        with open(path or spacecraft_file()) as f:
+            addresses = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(addresses, dict) or not addresses:
+        return None
+    return addresses.get(name) or next(iter(addresses.values()))
 
 
 def title(text):
