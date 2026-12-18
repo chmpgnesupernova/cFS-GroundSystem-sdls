@@ -707,7 +707,7 @@ class TelemetryWindowTest(WindowBase):
         finally:
             os.environ.pop(gs_instance.ENV) if old is None else os.environ.__setitem__(gs_instance.ENV, old)
         self.addCleanup(page.receiver.close)
-        page.edit_new_dest.setText("10.0.0.9")
+        page.edit_dest.setText("10.0.0.9")
         page.btn_add_dest.click()
         page.btn_remove_dest.click()
         self.assertEqual(sat.packets, [file_rx.add_dest_command("10.0.0.9", 1245),
@@ -718,7 +718,7 @@ class TelemetryWindowTest(WindowBase):
         self.addCleanup(main.receiver.close)
         main.btn_add_dest.click()
         self.assertIn("every frame now comes twice", main.lbl_dest.text())
-        page.edit_new_dest.setText("1234567890.1234567")  # too long: not sent
+        page.edit_dest.setText("1234567890.1234567")  # too long: not sent
         page.btn_add_dest.click()
         self.assertEqual(len(sat.packets), 2)
 
@@ -753,7 +753,7 @@ class TelemetryWindowTest(WindowBase):
         self.addCleanup(page.receiver.close)
         self.addCleanup(lambda: page.sender and page.sender.close())
         page.edit_sat.setText("127.0.0.1")
-        page.edit_new_dest.setText("10.0.0.9")
+        page.edit_dest.setText("10.0.0.9")
         page.btn_add_dest.click()
         frame, _ = rx.recvfrom(4096)
         self.assertEqual(sat_tc_extract_packet(frame), file_rx.add_dest_command("10.0.0.9", 1235))

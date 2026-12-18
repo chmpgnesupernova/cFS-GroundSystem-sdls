@@ -5,7 +5,7 @@
     0x08C0  downlink asked with START (DATA command, DOWNLINK): always received
     0x08C3  relay downlink: received only when its DestTag is this station's
 
-ADD_DEST / REMOVE_DEST (TO_LAB 0x1880 CC 7 / 8, NEW DEST : this instance's TM port) add or
+ADD_DEST / REMOVE_DEST (TO_LAB 0x1880 CC 7 / 8, DEST : this instance's TM port) add or
 remove a station as an extra TM destination: a second ground station (e.g. TM 1245) gets no TM,
 and so no relayed file, until it is added. Sent as TC to SAT : --sat-port (1234). SAT starts as
 the satellite IP this Ground System detected (RoutingService, the TM source address:
@@ -127,14 +127,14 @@ class FileRelayTelemetry(QDialog):
         self.edit_sat = QLineEdit(sat[0] or gs_instance.spacecraft_ip(self.spacecraft) or "127.0.0.1")
         self.edit_sat.setToolTip("Satellite IP the ADD_DEST / REMOVE_DEST TC goes to "
                                  "(default: the one this Ground System detected)")
-        self.edit_new_dest = QLineEdit("127.0.0.1")
-        self.edit_new_dest.setToolTip("IP of the station to add as a TM destination, as the satellite sees it")
+        self.edit_dest = QLineEdit("127.0.0.1")
+        self.edit_dest.setToolTip("IP of the station to add or remove as a TM destination, as the satellite sees it")
         self.tm_port = gs_instance.tm_port()
         self.btn_add_dest = QPushButton("ADD_DEST")
         self.btn_remove_dest = QPushButton("REMOVE_DEST")
-        self.btn_add_dest.setToolTip(f"TO_LAB: also send the TM frames to NEW DEST : {self.tm_port} "
+        self.btn_add_dest.setToolTip(f"TO_LAB: also send the TM frames to DEST : {self.tm_port} "
                                      "(for a second station; the main station TM 1235 already gets them)")
-        self.btn_remove_dest.setToolTip(f"TO_LAB: stop sending the TM frames to NEW DEST : {self.tm_port}")
+        self.btn_remove_dest.setToolTip(f"TO_LAB: stop sending the TM frames to DEST : {self.tm_port}")
         for button in (self.btn_add_dest, self.btn_remove_dest):
             button.setAutoDefault(False)
         self.btn_add_dest.clicked.connect(lambda: self.dest(True))
@@ -145,14 +145,14 @@ class FileRelayTelemetry(QDialog):
         sat_row.addWidget(self.edit_sat, 1)
         sat_row.addWidget(QLabel(f"TC port {self.sat_port}"))
         dest_row = QHBoxLayout()
-        dest_row.addWidget(self.edit_new_dest, 1)
+        dest_row.addWidget(self.edit_dest, 1)
         dest_row.addWidget(QLabel(f"TM port {self.tm_port}"))
         dest_buttons = QHBoxLayout()
         dest_buttons.addWidget(self.btn_add_dest)
         dest_buttons.addWidget(self.btn_remove_dest)
         rx.addWidget(QLabel("SAT"), 10, 0)
         rx.addLayout(sat_row, 10, 1)
-        rx.addWidget(QLabel("NEW DEST"), 11, 0)
+        rx.addWidget(QLabel("DEST"), 11, 0)
         rx.addLayout(dest_row, 11, 1)
         rx.addLayout(dest_buttons, 12, 1)
         rx.addWidget(self.lbl_dest, 13, 0, 1, 2)
@@ -274,8 +274,8 @@ class FileRelayTelemetry(QDialog):
             self.edit_sat.setText(ip)
 
     def dest(self, add):
-        """ADD_DEST / REMOVE_DEST NEW DEST : this instance's TM port, sent to SAT."""
-        ip, name = self.edit_new_dest.text().strip(), "ADD_DEST" if add else "REMOVE_DEST"
+        """ADD_DEST / REMOVE_DEST DEST : this instance's TM port, sent to SAT."""
+        ip, name = self.edit_dest.text().strip(), "ADD_DEST" if add else "REMOVE_DEST"
         host = self.edit_sat.text().strip()
         try:
             ipaddress.IPv4Address(host)
@@ -293,7 +293,7 @@ class FileRelayTelemetry(QDialog):
         error = self.sender.send(packet)
         if error:
             return self._dest_status(f"{name} not sent: {error}", ok=False)
-        note = " (TM 1235: if NEW DEST is also the OUTPUT_ENABLE IP, every frame now comes twice)" \
+        note = " (TM 1235: if DEST is also the OUTPUT_ENABLE IP, every frame now comes twice)" \
             if add and self.tm_port == gs_instance.DEFAULT_PORT else ""
         return self._dest_status(f"{name} {ip}:{self.tm_port} sent to {host}:{self.sat_port}{note}",
                                  ok=not note)
