@@ -87,17 +87,25 @@ class _Widget:
         self._value = 0
         self._max = 100
         self._enabled = True
+        self._modified = False
 
     def __getattr__(self, name):
         if name.startswith("__"):
             raise AttributeError(name)
         return lambda *a, **k: None
 
-    def setText(self, text):
+    def setText(self, text):  # as in Qt: text set by the program is not "modified" (typed by hand)
         self._text = text
+        self._modified = False
 
     def text(self):
         return self._text
+
+    def setModified(self, flag):
+        self._modified = flag
+
+    def isModified(self):
+        return self._modified
 
     setPlainText, toPlainText = setText, text
 
@@ -179,6 +187,24 @@ class _QThread:
         return True
 
 
+class _QTimer:
+    """Fires only when a test calls its slot; start / stop / isActive as in Qt."""
+
+    timeout = _SignalAttr()
+
+    def __init__(self, *_):
+        self._active = False
+
+    def start(self, *_):
+        self._active = True
+
+    def stop(self):
+        self._active = False
+
+    def isActive(self):
+        return self._active
+
+
 class _QFileDialog:
     next_path = ""
 
@@ -194,7 +220,7 @@ class _QFileDialog:
 @contextlib.contextmanager
 def qt_stubs():
     qtcore = types.ModuleType("PyQt5.QtCore")
-    qtcore.QThread, qtcore.pyqtSignal = _QThread, lambda *_: _SignalAttr()
+    qtcore.QThread, qtcore.QTimer, qtcore.pyqtSignal = _QThread, _QTimer, lambda *_: _SignalAttr()
     qtwidgets = types.ModuleType("PyQt5.QtWidgets")
     for name in ("QGridLayout", "QGroupBox", "QHBoxLayout", "QLabel", "QLineEdit", "QPlainTextEdit",
                  "QProgressBar", "QPushButton", "QSpinBox", "QVBoxLayout", "QApplication"):
@@ -344,6 +370,11 @@ class WindowBase(unittest.TestCase):
         os.environ["GS_FILE_RELAY_STATE"] = str(self.state)
         self.addCleanup(lambda: os.environ.__setitem__("GS_FILE_RELAY_STATE", old) if old is not None
                         else os.environ.pop("GS_FILE_RELAY_STATE", None))
+        self.spacecraft = self.tmp / "spacecraft.json"  # what RoutingService detected (none yet)
+        old_sc = os.environ.get("GS_SPACECRAFT_FILE")
+        os.environ["GS_SPACECRAFT_FILE"] = str(self.spacecraft)
+        self.addCleanup(lambda: os.environ.__setitem__("GS_SPACECRAFT_FILE", old_sc) if old_sc is not None
+                        else os.environ.pop("GS_SPACECRAFT_FILE", None))
 
 
 class FakeSat:
@@ -676,7 +707,7 @@ class TelemetryWindowTest(WindowBase):
         finally:
             os.environ.pop(gs_instance.ENV) if old is None else os.environ.__setitem__(gs_instance.ENV, old)
         self.addCleanup(page.receiver.close)
-        page.edit_my_ip.setText("10.0.0.9")
+        page.edit_new_dest.setText("10.0.0.9")
         page.btn_add_dest.click()
         page.btn_remove_dest.click()
         self.assertEqual(sat.packets, [file_rx.add_dest_command("10.0.0.9", 1245),
@@ -687,9 +718,52 @@ class TelemetryWindowTest(WindowBase):
         self.addCleanup(main.receiver.close)
         main.btn_add_dest.click()
         self.assertIn("every frame now comes twice", main.lbl_dest.text())
-        page.edit_my_ip.setText("1234567890.1234567")  # too long: not sent
+        page.edit_new_dest.setText("1234567890.1234567")  # too long: not sent
         page.btn_add_dest.click()
         self.assertEqual(len(sat.packets), 2)
+
+    def test_sat_starts_as_the_detected_ip_and_follows_it_until_edited(self):
+        import gs_instance  # noqa: PLC0415
+
+        self.assertEqual(self.page.edit_sat.text(), "127.0.0.1")  # nothing detected yet
+        self.assertTrue(self.page.sat_timer.isActive())
+        gs_instance.record_spacecraft({"Spacecraft1": "192.168.7.2"})
+        self.page.follow_detected_sat()
+        self.assertEqual(self.page.edit_sat.text(), "192.168.7.2")
+        opened = self.mod.FileRelayTelemetry((), out_dir=self.out, dest_tag=2)  # opened after detection
+        self.addCleanup(opened.receiver.close)
+        self.assertEqual(opened.edit_sat.text(), "192.168.7.2")
+        self.page.edit_sat.setText("10.0.0.5")  # typed in by hand: kept
+        self.page.edit_sat.setModified(True)
+        gs_instance.record_spacecraft({"Spacecraft1": "192.168.7.3"})
+        self.page.follow_detected_sat()
+        self.assertEqual(self.page.edit_sat.text(), "10.0.0.5")
+        self.assertFalse(self.page.sat_timer.isActive())
+        given = self.mod.FileRelayTelemetry((), out_dir=self.out, dest_tag=2, sat=("10.1.1.1", 1234))  # --sat
+        self.addCleanup(given.receiver.close)
+        self.assertEqual(given.edit_sat.text(), "10.1.1.1")
+        self.assertFalse(given.sat_timer.isActive())
+
+    def test_add_dest_goes_to_the_sat_address(self):
+        rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(rx.close)
+        rx.bind(("127.0.0.1", 0))
+        rx.settimeout(2)
+        page = self.mod.FileRelayTelemetry((), out_dir=self.out, dest_tag=2, sat=(None, rx.getsockname()[1]))
+        self.addCleanup(page.receiver.close)
+        self.addCleanup(lambda: page.sender and page.sender.close())
+        page.edit_sat.setText("127.0.0.1")
+        page.edit_new_dest.setText("10.0.0.9")
+        page.btn_add_dest.click()
+        frame, _ = rx.recvfrom(4096)
+        self.assertEqual(sat_tc_extract_packet(frame), file_rx.add_dest_command("10.0.0.9", 1235))
+        self.assertIn(f"sent to 127.0.0.1:{rx.getsockname()[1]}", page.lbl_dest.text())
+        page.edit_sat.setText("sat.example")  # not an IP: nothing sent
+        page.btn_remove_dest.click()
+        self.assertIn("SAT 'sat.example' is not an IPv4 address", page.lbl_dest.text())
+        rx.settimeout(0.3)
+        with self.assertRaises(socket.timeout):
+            rx.recvfrom(4096)
 
     def test_subscriptions_from_the_telemetry_system(self):
         sub = self.mod.subscriptions

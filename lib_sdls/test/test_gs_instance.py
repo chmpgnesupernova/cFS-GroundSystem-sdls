@@ -196,6 +196,20 @@ class WindowsFollowTheInstanceTest(unittest.TestCase):
             self.addCleanup(os.remove, path)
             MiniCmdUtil("127.0.0.1", 9, "LE", "0x1882", 0)
 
+    def test_detected_spacecraft_for_the_pages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "sc.json")
+            self.assertIsNone(gs_instance.spacecraft_ip("Spacecraft1", path))  # no file yet
+            gs_instance.record_spacecraft({}, path)
+            self.assertIsNone(gs_instance.spacecraft_ip("Spacecraft1", path))  # none detected
+            gs_instance.record_spacecraft({"Spacecraft1": "192.168.0.10", "Spacecraft2": "10.0.0.2"}, path)
+            self.assertEqual(gs_instance.spacecraft_ip("Spacecraft2", path), "10.0.0.2")
+            self.assertEqual(gs_instance.spacecraft_ip("Spacecraft9", path), "192.168.0.10")  # the first one
+        with clean_env(GS_INSTANCE="1245"):
+            self.assertTrue(gs_instance.spacecraft_file().endswith(f"_{os.getuid()}-1245.json"))
+        with clean_env():
+            self.assertTrue(gs_instance.spacecraft_file().endswith(f"_{os.getuid()}.json"))
+
     def test_hk_rate_file_is_per_instance(self):
         import sch_lab  # noqa: PLC0415
 
